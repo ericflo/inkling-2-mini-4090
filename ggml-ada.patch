@@ -1,0 +1,490 @@
+--- a/ggml/src/ggml-cuda/mmf.cuh
++++ b/ggml/src/ggml-cuda/mmf.cuh
+@@ -45,14 +45,17 @@
+ 
+ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne, const size_t * src0_nb, const int src1_ncols, bool mul_mat_id);
+ 
+-template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool has_ids>
++struct mmf_direct_weight {};
++
++template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool has_ids, typename WeightReader = mmf_direct_weight>
+ __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
+ static __global__ void mul_mat_f(
+         const T * __restrict__ x, const float * __restrict__ y, const int32_t * __restrict__ ids, float * __restrict__ dst,
+         const int ncols, const int ncols_dst_total, const int nchannels_dst, const int stride_row, const int stride_col_y, const int stride_col_dst,
+         const int stride_col_id, const int stride_row_id,
+         const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+-        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
++        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
++        WeightReader read_weight = {}) {
+ // TODO: handle this in a consistent and simpler way after AMD MFMA support has been added
+ #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+ #if defined(AMD_WMMA_AVAILABLE)
+@@ -110,7 +113,9 @@
+     const int sample_x    = sample_dst / sample_ratio;
+     const int sample_y    = sample_dst;
+ 
+-    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x  + row0*stride_row ;
++    if constexpr (std::is_same_v<WeightReader,mmf_direct_weight>) {
++        x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x  + row0*stride_row ;
++    }
+     y   += int64_t(sample_y)  *stride_sample_y   + (has_ids ? 0 : channel_y  *stride_channel_y);
+     dst += int64_t(sample_dst)*stride_sample_dst + (has_ids ? 0 : channel_dst*stride_channel_dst);
+ 
+@@ -175,7 +180,11 @@
+             ggml_cuda_syncwarp();
+ #pragma unroll
+             for (int i = 0; i < tile_A::I; ++i) {
+-                tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row  + col];
++                if constexpr (std::is_same_v<WeightReader,mmf_direct_weight>) {
++                    tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row + col];
++                } else {
++                    tile_xy[i*tile_k_padded + threadIdx.x] = read_weight(row0 + itA*tile_A::I + i, col);
++                }
+             }
+             ggml_cuda_syncwarp();
+ #pragma unroll
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,3 +1,4 @@
++#include <cstring>
+ #include "common.cuh"
+ #include "mmq.cuh"
+ #include "quantize.cuh"
+@@ -132,6 +133,8 @@
+ }
+ 
+ // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
++extern void inkling_quantize_situ(const float*,const int*,void*,int64_t,int64_t,int64_t,int64_t,const float*,
++                                   const int*,int,int,float,float,cudaStream_t);
+ static int ggml_cuda_mmq_get_J_best(
+         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
+         int * nthreads_best = nullptr) {
+@@ -244,6 +247,13 @@
+             }
+         }
+ 
++        if (ids && src0->type == GGML_TYPE_NVFP4) {
++            static const int limit = [] {
++                const char* value = std::getenv("INKLING_MMQ_J");
++                return value ? std::max(8, std::atoi(value)) : 0;
++            }();
++            if (limit) ncols_opt = std::min<int64_t>(ncols_opt, limit);
++        }
+         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+     }
+     GGML_ASSERT(J_best > 0);
+@@ -359,6 +369,14 @@
+         } else if (dedup_bcast) {
+             quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
++        } else if (std::strcmp(dst->name,"inkling.situ.mmid")==0) {
++            GGML_ASSERT(src0->type==GGML_TYPE_NVFP4 && !use_native_fp4);
++            const float* sc=dst->src[3]?(const float*)dst->src[3]->data:nullptr;
++            float beta,lb;
++            std::memcpy(&beta,&dst->op_params[4],sizeof(float));
++            std::memcpy(&lb,&dst->op_params[5],sizeof(float));
++            inkling_quantize_situ(src1_d,ids_src1.get(),src1_q8_1.get(),ne10,s11,ne10_padded,ne11_flat,
++                                  sc,(const int*)ids->data,n_expert_used,ids->nb[1]/4,beta,lb,stream);
+         } else {
+             quantize_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1044,14 +1044,27 @@
+     __syncthreads();
+ 
+     // The fused kernel needs the whole K range of a tile in one block, so it always uses tiling.
+-    if constexpr (has_fusion || !ggml_cuda_mmq_get_stream_k(type, J, fallback, prec_src1)) {
++    const bool compact = type == GGML_TYPE_NVFP4 && ntx.z == 0;
++    if (compact || has_fusion || !ggml_cuda_mmq_get_stream_k(type, J, fallback, prec_src1)) {
+         // The fused kernel writes the GLU of I/2 up rows and I/2 gate rows per tile.
+         constexpr int I_dst = has_fusion ? I/2 : I;
+ 
+         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
+         const int wt = tmp2.x;
+-        const int zt = tmp2.y;
+-        const int jt = blockIdx.x;
++        int zt = tmp2.y;
++        int jt = blockIdx.x;
++        if (compact) {
++            // Expert e owns tiles beginning at floor(prefix[e]/J) + e. One
++            // guard tile per expert suffices even for a misaligned prefix.
++            int lo = 0, hi = nchannels_y.z;
++            while (lo + 1 < hi) {
++                int mid = (lo + hi) / 2;
++                if (expert_bounds[mid]/J + mid <= jt) lo = mid;
++                else hi = mid;
++            }
++            zt = lo;
++            jt -= expert_bounds[lo]/J + lo;
++        }
+         const int it = blockIdx.y;
+ 
+         // Defaults for regular matrix multiplication:
+@@ -1488,14 +1501,17 @@
+     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
+     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
+ 
+-    if (has_fusion || !config.stream_k) {
++    static const bool enable_compact = std::getenv("INKLING_COMPACT_MMQ") != nullptr;
++    const bool compact = type == GGML_TYPE_NVFP4 && enable_compact && args.expert_bounds && args.nsamples_y == 1;
++    if (compact || has_fusion || !config.stream_k) {
++        const dim3 grid = compact ? dim3(args.ncols_dst/J + args.nchannels_y, nty, 1) : block_nums_xy_tiling;
+         GGML_ASSERT(nty <= 65535); // gridDim.y limit
+-        mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
++        mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<grid, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+-             ntx_fd);
++             compact ? make_uint3(0,0,0) : ntx_fd);
+         return;
+     }
+ 
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -5,6 +5,11 @@
+ 
+ #include <cstdint>
+ #include <type_traits>
++#include <cstring>
++
++struct mmvq_device_args : ggml_cuda_mm_fusion_args_device {
++    const void * const * expert_ptrs = nullptr;
++};
+ 
+ // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
+ // has little exposed latency left to hide and the extra requests cost more than they save.
+@@ -621,7 +626,7 @@
+ template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q(
+-        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const mmvq_device_args fusion, float * dst_ptr,
+         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+         uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+@@ -738,7 +743,9 @@
+     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
+ 
+     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
++    const bool indirect = fusion.expert_ptrs && !shared_expert;
++    if (indirect) vx = fusion.expert_ptrs[channel_x];
++    const int kbx_offset = sample_x*stride_sample_x + (indirect ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
+ 
+     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
+@@ -880,7 +887,7 @@
+ template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
+ __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q_moe(
+-        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const mmvq_device_args fusion,
+         float * dst_ptr,
+         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+         const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
+@@ -929,7 +936,7 @@
+     }
+ 
+     const uint32_t token_idx   = threadIdx.y;
+-    const int      row0        = c_rows_per_block*blockIdx.x;
++    const int      row0        = c_rows_per_block*(blockIdx.x + blockIdx.z*gridDim.x);
+     const int      blocks_per_row_x = ncols_x / qk;
+     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
+ 
+@@ -944,7 +951,9 @@
+     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+ 
+     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
+-    const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
++    const bool indirect = fusion.expert_ptrs && !shared_expert;
++    if (indirect) vx = fusion.expert_ptrs[channel_x];
++    const int kbx_offset = (indirect ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
+ 
+     // partial sum for each thread
+     float tmp[c_rows_per_block] = {0.0f};
+@@ -1045,7 +1054,7 @@
+ 
+ template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
+ static void mul_mat_vec_q_switch_fusion(
+-        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
++        const void * vx, const void * vy, const int32_t * ids, const mmvq_device_args fusion, float * dst,
+         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+         const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+@@ -1075,18 +1084,45 @@
+         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+ }
+ 
+-template <ggml_type type>
++template <ggml_type type, int rows_per_block=2>
+ static void mul_mat_vec_q_moe_launch(
+-        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
++        const void * vx, const void * vy, const int32_t * ids, const mmvq_device_args fusion, float * dst,
+         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+         const uint32_t ncols_dst, const uint32_t ids_stride,
+         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+ 
+-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
++    if constexpr(type==GGML_TYPE_NVFP4 && rows_per_block==2){
++        static const int requested=[](){
++            const char* env=std::getenv("INKLING_MOE_ROWS");
++            return env?std::atoi(env):2;
++        }();
++        // The kernel unrolls weight reads for every row in a CTA. Use complete tiles.
++        if((requested==1 || requested==4 || requested==8) && nrows_x%requested==0){
++#define INKLING_EXPERT_ARGS vx,vy,ids,fusion,dst,ncols_x,nchannels_y,nrows_x,stride_row_x,stride_col_y,stride_col_dst, \
++            stride_channel_x,stride_channel_y,stride_channel_dst,ncols_dst,ids_stride,warp_size,nchannels_dst,stream
++            if(requested==1)mul_mat_vec_q_moe_launch<type,1>(INKLING_EXPERT_ARGS);
++            else if(requested==4)mul_mat_vec_q_moe_launch<type,4>(INKLING_EXPERT_ARGS);
++            else mul_mat_vec_q_moe_launch<type,8>(INKLING_EXPERT_ARGS);
++#undef INKLING_EXPERT_ARGS
++            return;
++        }
++    }
+     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
++    dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
++    if constexpr (type == GGML_TYPE_NVFP4) {
++        // Visit all eight routing ranks for a narrow band of output rows before moving
++        // to the next band. Neighboring tokens often select the same expert at different ranks.
++        static const int row_band = [] {
++            const char* value = std::getenv("INKLING_EXPERT_ROW_BAND");
++            return value ? std::atoi(value) : 0;
++        }();
++        if (row_band > 0 && nblocks_rows % row_band == 0 && nblocks_rows / row_band <= 65535) {
++            block_nums.x = row_band;
++            block_nums.z = nblocks_rows / row_band;
++        }
++    }
+     const dim3 block_dims(warp_size, ncols_dst);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+ 
+@@ -1110,7 +1146,7 @@
+ 
+ template <ggml_type type>
+ static void mul_mat_vec_q_switch_ncols_dst(
+-        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
++        const void * vx, const void * vy, const int32_t * ids, const mmvq_device_args fusion, float * dst,
+         const int ncols_x, const int nrows_x, const int ncols_dst,
+         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
+@@ -1301,7 +1337,7 @@
+     }
+ }
+ static void mul_mat_vec_q_switch_type(
+-        const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
++        const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const mmvq_device_args fusion, float * dst,
+         const int ncols_x, const int nrows_x, const int ncols_dst,
+         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
+@@ -1478,8 +1514,11 @@
+     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
+     float         *  dst_d =       (float         *)  dst->data;
+ 
+-    ggml_cuda_mm_fusion_args_device fusion_local{};
+-
++    mmvq_device_args fusion_local{};
++
++    if (ids && dst->src[3] && dst->src[3]->type == GGML_TYPE_I64 && std::strcmp(dst->name, "inkling.indirect.experts") == 0) {
++        fusion_local.expert_ptrs = static_cast<const void * const *>(dst->src[3]->data);
++    }
+     if (fusion) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+@@ -1609,7 +1648,7 @@
+     const int stride_row_x = ne00 / ggml_blck_size(src0->type);
+     const int stride_col_y = src1_padded_row_size / QK8_1;
+ 
+-    ggml_cuda_mm_fusion_args_device fusion_local{};
++    mmvq_device_args fusion_local{};
+     mul_mat_vec_q_switch_type(
+         src0_dd_i, src0->type, src1_ddq_i, nullptr, fusion_local, dst_dd_i, ne00, row_diff, src1_ncols, stride_row_x, stride_col_y, nrows_dst,
+         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -453,11 +453,17 @@
+ }
+ 
+ // scatter: grid over tokens, quantize once, write to all the token's compact rows
+-template <mmq_q8_1_ds_layout ds_layout, bool scatter>
++struct inkling_situ_args {
++    const float* scale;
++    const int* ids;
++    int k, stride;
++    float beta, inv_beta, lb, inv_lb;
++};
++template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool fused_situ=false>
+ static __global__ void quantize_mmq_q8_1(
+         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
+         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+-        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
++        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used, inkling_situ_args situ={}) {
+ 
+     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+@@ -488,7 +494,22 @@
+     const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
+ 
+     // Load 4 floats per thread and calculate max. abs. value between them:
+-    const float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if constexpr(fused_situ) {
++        if(i0<ne00) {
++            float4 up=x4[(base_idx+i00+ne00)/4];
++            const int orig=ids[blockIdx.x];
++            const float sc=situ.scale ? situ.scale[situ.ids[orig/situ.k*situ.stride+orig%situ.k]] : 1.f;
++            auto activate=[&](float g,float u) {
++                g=__fmul_rn(g,sc); u=__fmul_rn(u,sc);
++                float a=fmaf(situ.beta,tanhf(fmaf(situ.inv_beta,g,0.f)),0.f);
++                a=__fmul_rn(a,1.f/(1.f+expf(-g)));
++                if(situ.lb>0.f) u=fmaf(situ.lb,tanhf(fmaf(situ.inv_lb,u,0.f)),0.f);
++                return __fmul_rn(a,u);
++            };
++            xi=make_float4(activate(xi.x,up.x),activate(xi.y,up.y),activate(xi.z,up.z),activate(xi.w,up.w));
++        }
++    }
+     float amax = fabsf(xi.x);
+     amax = fmaxf(amax, fabsf(xi.y));
+     amax = fmaxf(amax, fabsf(xi.z));
+@@ -692,3 +713,11 @@
+         quantize_mmq_mxfp4<false><<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+     }
+ }
++
++void inkling_quantize_situ(const float* x,const int* permutation,void* y,int64_t F,int64_t stride,int64_t padded,
++                           int64_t rows,const float* scale,const int* ids,int k,int ids_stride,float beta,float lb,cudaStream_t stream) {
++    const dim3 grid(rows,(padded+4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ-1)/(4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ));
++    inkling_situ_args args{scale,ids,k,ids_stride,beta,1.f/beta,lb,lb>0.f?1.f/lb:0.f};
++    quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4,false,true><<<grid,CUDA_QUANTIZE_BLOCK_SIZE_MMQ,0,stream>>>(
++        x,permutation,y,F,stride,0,0,padded,rows,1,0,args);
++}
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -87,6 +87,7 @@
+ #include <limits>
+ #include <map>
+ #include <memory>
++#include <unordered_set>
+ #include <mutex>
+ #include <cstdarg>
+ #include <cstdio>
+@@ -790,10 +791,45 @@
+ 
+ // cuda buffer
+ 
++// A synchronous caller can share a scratch address across separately retained
++// graphs. A second live allocation for the same graph always gets normal storage.
++struct inkling_verify_arena {
++    int device;
++    size_t capacity;
++    void* data = nullptr;
++    std::mutex mutex;
++    std::unordered_set<const void*> graphs;
++    inkling_verify_arena(int device, size_t capacity) : device(device), capacity(capacity) {}
++    ~inkling_verify_arena() {
++        if (data) { ggml_cuda_set_device(device); CUDA_CHECK(cudaFree(data)); }
++    }
++};
++struct inkling_verify_scope {
++    const void* group = nullptr;
++    const void* graph = nullptr;
++    size_t cap = 0;
++    std::weak_ptr<inkling_verify_arena> arena;
++};
++static thread_local inkling_verify_scope inkling_verify_scope_tls;
++extern "C" GGML_BACKEND_API void inkling_verify_workspace_begin(const void* group, const void* graph, size_t capacity) {
++    auto& scope = inkling_verify_scope_tls;
++    if (scope.group != group) scope.arena.reset();
++    scope.group = group;
++    scope.graph = graph;
++    scope.cap = capacity;
++}
++extern "C" GGML_BACKEND_API void inkling_verify_workspace_end() {
++    inkling_verify_scope_tls.graph = nullptr;
++    inkling_verify_scope_tls.cap = 0;
++}
++
+ struct ggml_backend_cuda_buffer_context {
+     int device;
+     void * dev_ptr = nullptr;
+     std::string name;
++    std::shared_ptr<inkling_verify_arena> shared;
++    bool owns_address = true;
++    const void* graph = nullptr;
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+@@ -801,7 +837,12 @@
+     }
+ 
+     ~ggml_backend_cuda_buffer_context() {
+-        CUDA_CHECK(cudaFree(dev_ptr));
++        if (shared) {
++            std::lock_guard<std::mutex> lock(shared->mutex);
++            shared->graphs.erase(graph);
++        } else {
++            if (owns_address) CUDA_CHECK(cudaFree(dev_ptr));
++        }
+     }
+ };
+ 
+@@ -953,6 +994,29 @@
+ 
+     ggml_cuda_set_device(buft_ctx->device);
+ 
++    auto& scope = inkling_verify_scope_tls;
++    if (scope.graph && size >= (512u << 10) && size <= scope.cap) {
++        auto arena = scope.arena.lock();
++        if (!arena) {
++            arena = std::make_shared<inkling_verify_arena>(buft_ctx->device, scope.cap);
++            if (ggml_backend_cuda_get_device_count() > 0 &&
++                ggml_cuda_device_malloc(&arena->data, scope.cap, buft_ctx->device) == cudaSuccess) {
++                scope.arena = arena;
++            } else {
++                cudaGetLastError();
++                arena.reset();
++            }
++        }
++        if (arena && arena->device == buft_ctx->device && size <= arena->capacity) {
++            std::lock_guard<std::mutex> lock(arena->mutex);
++            if (arena->graphs.insert(scope.graph).second) {
++                auto* ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, arena->data);
++                ctx->shared = arena; ctx->graph = scope.graph;
++                return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
++            }
++        }
++    }
++
+     void * dev_ptr;
+     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+     if (err != cudaSuccess) {
+@@ -965,6 +1029,12 @@
+     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+ 
+     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
++}
++
++extern "C" ggml_backend_buffer_t inkling_wrap_cuda_address(int device,void* address,size_t bytes) {
++    auto* ctx=new ggml_backend_cuda_buffer_context(device,address);
++    ctx->owns_address=false;
++    return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device),ggml_backend_cuda_buffer_interface,ctx,bytes);
+ }
+ 
+ static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+@@ -2864,6 +2934,10 @@
+             continue;
+         }
+ 
++        // This custom op chooses its distant attention stripes from the current host position.
++        // Reuse its ggml execution plan, while launching each stripe for this invocation.
++        if (node->op == GGML_OP_CUSTOM && strcmp(node->name, "inkling.prompt.position") == 0) return false;
++
+         if (max_tokens > 0 && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[1] &&
+             node->src[1]->ne[1] * (node->op == GGML_OP_MUL_MAT_ID ? node->src[1]->ne[2] : 1) > max_tokens) {
+             use_cuda_graph = false;

@@ -1,0 +1,24 @@
+diff --git a/src/program/inkling_main.cpp b/src/program/inkling_main.cpp
+index 0f00b15..1447949 100644
+--- a/src/program/inkling_main.cpp
++++ b/src/program/inkling_main.cpp
+@@ -2831,7 +2831,7 @@ void load_lora(Model& m, const std::string& path, float user_scale) {
+ void usage() {
+     std::fprintf(stderr,
+                  "usage: xolotl-inkling --serve --native <inkling-2-mini.gguf> [--context N] [--ubatch N] [--threads N]\n"
+-                 "       [--cpu-exps L] [--kv-type f16|q8_0|k8v4] [--dspark F | --mtp] [--attn-budget N] [--park-idle SECS] [--peer-vram URL]\n"
++                 "       [--cpu-exps L] [--kv-type f16|q8_0|k8v4|k4v4] [--dspark F | --mtp] [--attn-budget N] [--park-idle SECS] [--peer-vram URL]\n"
+                  "       [--no-park-copy] [--route-log PATH] [--lora ADAPTER.gguf [--lora-scale S]]\n"
+                  "  --lora applies a LoRA adapter (as written by --train) to the attention projections at serve time.\n"
+                  "  --route-log appends per-visit routing records (slot, phys, pass, ids, w) for expert-usage analysis;\n"
+@@ -2941,8 +2941,9 @@ int main(int argc, char** argv) {
+             const std::string v = val();
+             if (v == "f16") { kv_k = kv_v = GGML_TYPE_F16; }
+             else if (v == "q8_0") { kv_k = kv_v = GGML_TYPE_Q8_0; }
++            else if (v == "k4v4") { kv_k = kv_v = GGML_TYPE_Q4_0; }
+             else if (v == "k8v4") { kv_k = GGML_TYPE_Q8_0; kv_v = GGML_TYPE_Q4_0; }
+-            else { std::fprintf(stderr, "xolotl-inkling: --kv-type takes f16, q8_0 or k8v4 (got %s)\n", v.c_str()); return 2; }
++            else { std::fprintf(stderr, "xolotl-inkling: --kv-type takes f16, q8_0, k8v4 or k4v4 (got %s)\n", v.c_str()); return 2; }
+         }
+         else if (a == "-h" || a == "--help") { usage(); return 0; }
+         else std::fprintf(stderr, "xolotl-inkling: ignoring unknown option %s\n", a.c_str());

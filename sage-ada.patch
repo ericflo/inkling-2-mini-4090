@@ -1,0 +1,315 @@
+diff --git a/csrc/dispatch_utils.h b/csrc/dispatch_utils.h
+index 6d798e6..47abf30 100644
+--- a/csrc/dispatch_utils.h
++++ b/csrc/dispatch_utils.h
+@@ -15,7 +15,6 @@
+  */
+ 
+ #pragma once
+-#include <torch/extension.h>
+ #include <cstdint>
+ #include <sstream>
+ #include <stdexcept>
+diff --git a/csrc/qattn/attn_utils.cuh b/csrc/qattn/attn_utils.cuh
+index 6f8b87c..a51688f 100644
+--- a/csrc/qattn/attn_utils.cuh
++++ b/csrc/qattn/attn_utils.cuh
+@@ -18,7 +18,6 @@
+ #include "../utils.cuh"
+ #include <cuda_fp16.h>
+ #include <cuda_pipeline_primitives.h>
+-#include <torch/extension.h>
+ 
+ #include "../cp_async.cuh"
+ #include "../mma.cuh"
+@@ -351,7 +350,7 @@ __device__ __forceinline__ void apply_out_of_bound_mask(const uint32_t &K_idx_la
+ }
+ 
+ // for DTypeQKAccum float
+-template <uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_v, bool use_half_o_scale, bool exp_offset, bool fuse_scale=false, typename DTypeSVAccum>
++template <uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_v, bool use_half_o_scale, bool exp_offset, bool fuse_scale=false, typename DTypeSVAccum, int probability_shift=0>
+ __device__ __forceinline__ void update_mdo(float RS[][num_tiles_k][8], DTypeSVAccum RO[][num_tiles_v][8], float m[][2], float d[][2], const float &sm_scale)
+ {
+   static_assert(std::is_same<DTypeSVAccum, half>::value || (!use_half_o_scale));
+@@ -376,7 +375,7 @@ __device__ __forceinline__ void update_mdo(float RS[][num_tiles_k][8], DTypeSVAc
+       {
+         if constexpr (exp_offset)
+         {
+-          m_temp = fmaf(m_temp, sm_scale, -S_FP8_OFFSET);
++          m_temp = fmaf(m_temp, sm_scale, (probability_shift - S_FP8_OFFSET));
+         }
+         else
+         {
+@@ -385,7 +384,7 @@ __device__ __forceinline__ void update_mdo(float RS[][num_tiles_k][8], DTypeSVAc
+       }
+       else if constexpr (exp_offset)
+       {        
+-        m_temp += (-S_FP8_OFFSET);        
++        m_temp += ((probability_shift - S_FP8_OFFSET));        
+       }
+ 
+       // exchange element with the 4 threads in the row
+@@ -780,8 +779,7 @@ template <uint32_t num_warps_q, uint32_t num_warps_k,
+ __device__ __forceinline__ void compute_fp8_sv(const smem_t<swizzle_mode, stride> &smem_V, uint32_t RS_f8[][num_tiles_k / 2][4], DTypeSVAccum RO[][num_tiles_v][8], float d[][2])
+ {
+   uint32_t smem_V_row_base = get_lane_id() % 8 + (get_lane_id() / 16) * 8;
+-  // uint32_t smem_V_col_base = get_warp_idx_k<num_warps_q, num_warps_k>() * ((16 * num_tiles_k) / 16) + (get_lane_id() / 8) % 2;
+-  uint32_t smem_V_col_base = (get_lane_id() / 8) % 2;
++  uint32_t smem_V_col_base = get_warp_idx_k<num_warps_q, num_warps_k>() * num_tiles_k + (get_lane_id() / 8) % 2;
+ #pragma unroll
+   for (uint32_t fk = 0; fk < num_tiles_k / 2; fk++)
+   {
+@@ -816,8 +814,7 @@ template <uint32_t num_warps_q, uint32_t num_warps_k,
+ __device__ __forceinline__ void compute_fp8_sv_inst_buf(const smem_t<swizzle_mode, stride> &smem_V, uint32_t RS_f8[][num_tiles_k / 2][4], DTypeSVAccum RO[][num_tiles_v][8], float d[][2])
+ {
+   uint32_t smem_V_row_base = get_lane_id() % 8 + (get_lane_id() / 16) * 8;
+-  // uint32_t smem_V_col_base = get_warp_idx_k<num_warps_q, num_warps_k>() * ((16 * num_tiles_k) / 16) + (get_lane_id() / 8) % 2;
+-  uint32_t smem_V_col_base = (get_lane_id() / 8) % 2;
++  uint32_t smem_V_col_base = get_warp_idx_k<num_warps_q, num_warps_k>() * num_tiles_k + (get_lane_id() / 8) % 2;
+ 
+   float RO_inst_buf[num_tiles_q][num_tiles_v][8];
+ 
+@@ -895,12 +892,11 @@ __device__ __forceinline__ void compute_fp8_sv_inst_buf(const smem_t<swizzle_mod
+ 
+ template <uint32_t num_warps_q, uint32_t num_warps_k, 
+           uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_v,
+-          SwizzleMode swizzle_mode, uint32_t stride, typename DTypeSVAccum>
++          SwizzleMode swizzle_mode, uint32_t stride, typename DTypeSVAccum, bool retry_overflow=false>
+ __device__ __forceinline__ void compute_fp8_sv_inst_buf_fp16_accu(const smem_t<swizzle_mode, stride> &smem_V, uint32_t RS_f8[][num_tiles_k / 2][4], DTypeSVAccum RO[][num_tiles_v][8], float d[][2])
+ {
+   uint32_t smem_V_row_base = get_lane_id() % 8 + (get_lane_id() / 16) * 8;
+-  // uint32_t smem_V_col_base = get_warp_idx_k<num_warps_q, num_warps_k>() * ((16 * num_tiles_k) / 16) + (get_lane_id() / 8) % 2;
+-  uint32_t smem_V_col_base = (get_lane_id() / 8) % 2;
++  uint32_t smem_V_col_base = get_warp_idx_k<num_warps_q, num_warps_k>() * num_tiles_k + (get_lane_id() / 8) % 2;
+ 
+   uint32_t RO_int32[num_tiles_q][num_tiles_v][4];
+ 
+@@ -959,6 +955,25 @@ __device__ __forceinline__ void compute_fp8_sv_inst_buf_fp16_accu(const smem_t<s
+       offset_V = smem_V.advance_offset_by_row<16>(offset_V);
+     }
+   }
++  if constexpr (retry_overflow) {
++    // The four bytes in each register hold two IEEE half subtotals. If any
++    // exponent is all ones, recompute this warp's tile using FP32 tensor cores.
++    unsigned overflow = 0;
++#pragma unroll
++    for (int q = 0; q < num_tiles_q; ++q)
++#pragma unroll
++      for (int v = 0; v < num_tiles_v; ++v)
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++          const uint32_t pair = RO_int32[q][v][p];
++          overflow |= ((pair & 0x7c00u) == 0x7c00u) | ((pair & 0x7c000000u) == 0x7c000000u);
++        }
++    if (__any_sync(0xffffffff, overflow)) {
++      compute_fp8_sv_inst_buf<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k, num_tiles_v,
++          swizzle_mode, stride>(smem_V, RS_f8, RO, d);
++      return;
++    }
++  }
+   float RO_tmp_float[2];
+ #pragma unroll
+   for(int i = 0; i < num_tiles_q; i++){
+diff --git a/csrc/qattn/qk_int_sv_f8_cuda_sm89.cuh b/csrc/qattn/qk_int_sv_f8_cuda_sm89.cuh
+index f39719f..fb3dd54 100644
+--- a/csrc/qattn/qk_int_sv_f8_cuda_sm89.cuh
++++ b/csrc/qattn/qk_int_sv_f8_cuda_sm89.cuh
+@@ -17,7 +17,6 @@
+ #include "../utils.cuh"
+ #include <cuda_fp16.h>
+ #include <cuda_pipeline_primitives.h>
+-#include <torch/extension.h>
+ 
+ #include "../cp_async.cuh"
+ #include "../mma.cuh"
+@@ -41,8 +40,15 @@
+ #define MMA_SV_N 16
+ #define MMA_SV_K 32
+ 
++struct InklingStripeMerge {
++  float scale;
++  uint32_t valid_packed_rows;
++  float* output;
++  float* normalizer;
++};
++
+ template<uint32_t CTA_Q, uint32_t CTA_K, uint32_t WARP_Q, uint32_t WARP_K, uint32_t head_dim, DataType DTypeQK, QuantGranularity Q_GRAN, QuantGranularity K_GRAN,
+-        typename DTypeSVAccum = float, bool use_inst_buffer = false, typename DTypeOut = half, ComputeUnit DenominatorAccumUnit, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale=false, bool fuse_v_mean=false, bool use_pv_fp16_accu=false>
++        typename DTypeSVAccum = float, bool use_inst_buffer = false, typename DTypeOut = half, ComputeUnit DenominatorAccumUnit, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale=false, bool fuse_v_mean=false, bool use_pv_fp16_accu=false, bool fixed_q32_scale=false, bool merge_stripe=false, int probability_shift=0, bool retry_overflow=false>
+ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restrict__ K, int8_t *__restrict__ V, DTypeOut *__restrict__ O, float *__restrict__ Lse,
+                       float *__restrict__ Q_scale, float *__restrict__ K_scale, float *__restrict__ V_scale, float *__restrict__ V_mean,
+                       const uint32_t qo_len, const uint32_t kv_len, const uint32_t num_kv_groups,
+@@ -50,8 +56,11 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+                       const uint32_t stride_bz_k, const uint32_t stride_seq_k, const uint32_t stride_h_k,
+                       const uint32_t stride_bz_v, const uint32_t stride_h_v, const uint32_t stride_d_v,
+                       const uint32_t stride_bz_o, const uint32_t stride_seq_o, const uint32_t stride_h_o,
+-                      float sm_scale)
++                      typename std::conditional<merge_stripe, InklingStripeMerge, float>::type scale_or_merge)
+ {
++  float sm_scale;
++  if constexpr (merge_stripe) sm_scale = scale_or_merge.scale;
++  else sm_scale = scale_or_merge;
+   // compile time check
+   static_assert(DTypeQK == DataType::kInt8 || DTypeQK == DataType::kInt4, "DTypeQK must be int8 or int4");
+   static_assert(Q_GRAN == QuantGranularity::kPerBlock || Q_GRAN == QuantGranularity::kPerWarp || Q_GRAN == QuantGranularity::kPerThread, "Q_GRAN must be kPerBlock, kPerWarp or kPerThread");
+@@ -106,6 +115,8 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+   {
+     const uint32_t num_warp_block_q = gridDim.x * num_warps_q;
+     q_scale_idx = batch_id * num_qo_heads * num_warp_block_q + head_id * num_warp_block_q + bx * num_warps_q + get_warp_idx_q<num_warps_q, num_warps_k>();
++    // Inkling packs one query scale per 32 consecutive rows for either warp geometry.
++    if constexpr (WARP_Q == 16 && fixed_q32_scale) q_scale_idx /= 2;
+   }
+   else if constexpr (Q_GRAN == QuantGranularity::kPerThread)
+   {
+@@ -304,11 +315,11 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+ 
+     if constexpr (std::is_same<DTypeSVAccum, float>::value)
+     {
+-      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false>(RS_f32, RO, m, d, sm_scale);
++      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false, DTypeSVAccum, probability_shift>(RS_f32, RO, m, d, sm_scale);
+     }
+     else if constexpr (std::is_same<DTypeSVAccum, half>::value)
+     {
+-      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, true, true, false>(RS_f32, RO, m, d, sm_scale);
++      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, true, true, false, DTypeSVAccum, probability_shift>(RS_f32, RO, m, d, sm_scale);
+     }
+ 
+     if constexpr (DenominatorAccumUnit == ComputeUnit::kCudaCore)
+@@ -353,7 +364,7 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+           smem_V, RS_f8, RO, d);   
+       }
+       else{
+-        compute_fp8_sv_inst_buf_fp16_accu<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k, num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V>(
++        compute_fp8_sv_inst_buf_fp16_accu<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k, num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V, DTypeSVAccum, retry_overflow>(
+           smem_V, RS_f8, RO, d);   
+       }
+     }
+@@ -412,11 +423,11 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+ 
+     if constexpr (std::is_same<DTypeSVAccum, float>::value)
+     {
+-      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false>(RS_f32, RO, m, d, original_sm_scale);
++      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false, DTypeSVAccum, probability_shift>(RS_f32, RO, m, d, original_sm_scale);
+     }
+     else if constexpr (std::is_same<DTypeSVAccum, half>::value)
+     {
+-      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, true, true, false>(RS_f32, RO, m, d, original_sm_scale);
++      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, true, true, false, DTypeSVAccum, probability_shift>(RS_f32, RO, m, d, original_sm_scale);
+     }
+ 
+     if constexpr (DenominatorAccumUnit == ComputeUnit::kCudaCore)
+@@ -461,7 +472,7 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+           smem_V, RS_f8, RO, d);
+       }
+       else{
+-        compute_fp8_sv_inst_buf_fp16_accu<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k, num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V>(
++        compute_fp8_sv_inst_buf_fp16_accu<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k, num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V, DTypeSVAccum, retry_overflow>(
+           smem_V, RS_f8, RO, d);   
+       }
+     }
+@@ -519,11 +530,11 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+ 
+     if constexpr (std::is_same<DTypeSVAccum, float>::value)
+     {
+-      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false>(RS_f32, RO, m, d, original_sm_scale);
++      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, false, true, false, DTypeSVAccum, probability_shift>(RS_f32, RO, m, d, original_sm_scale);
+     }
+     else if constexpr (std::is_same<DTypeSVAccum, half>::value)
+     {
+-      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, true, true, false>(RS_f32, RO, m, d, original_sm_scale);
++      update_mdo<num_tiles_q, num_tiles_k, num_tiles_v, true, true, false, DTypeSVAccum, probability_shift>(RS_f32, RO, m, d, original_sm_scale);
+     }
+ 
+     if constexpr (DenominatorAccumUnit == ComputeUnit::kCudaCore)
+@@ -558,7 +569,7 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+           smem_V, RS_f8, RO, d);
+       }
+       else{
+-        compute_fp8_sv_inst_buf_fp16_accu<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k, num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V>(
++        compute_fp8_sv_inst_buf_fp16_accu<num_warps_q, num_warps_k, num_tiles_q, num_tiles_k, num_tiles_v, swizzle_mode_V, V_SMEM_STRIDE / PACK_SIZE_V, DTypeSVAccum, retry_overflow>(
+           smem_V, RS_f8, RO, d);   
+       }
+     }
+@@ -571,6 +582,8 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+ 
+   normalize_d<num_tiles_q, num_tiles_v, ComputeUnit::kCudaCore>(RO, m, d);
+ 
++#include "sage_dual_key.cuh"
++
+   // ! here we just implement the case for fp32 acumulation
+   if constexpr (fuse_v_scale)
+   {
+@@ -620,6 +633,52 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+     }
+   }
+ 
++  // Each warp owns all channels of its packed query rows. For a single split
++  // merge in registers, preserving the half rounding of the standalone output.
++  if constexpr (merge_stripe) {
++    static_assert(WARP_K == CTA_K && return_lse && std::is_same<DTypeOut, half>::value);
++    const uint32_t warp_row = bx * CTA_Q + get_warp_idx_q<num_warps_q, num_warps_k>() * WARP_Q;
++#pragma unroll
++    for (uint32_t fq = 0; fq < num_tiles_q; ++fq) {
++#pragma unroll
++      for (uint32_t upper = 0; upper < 2; ++upper) {
++        const uint32_t packed = warp_row + fq * 16 + upper * 8 + lane_id / 4;
++        const bool valid = packed < scale_or_merge.valid_packed_rows;
++        const uint32_t target = (packed / 3) * (num_qo_heads * 3) + 3 * head_id + packed % 3;
++        float old_weight = 0, new_weight = 0;
++        if ((lane_id & 3) == 0 && valid) {
++          const float old_lse = scale_or_merge.normalizer[target];
++          const float stripe_lse = math::ptx_log2(d[fq][upper]) + m[fq][upper];
++          const float peak = fmaxf(old_lse, stripe_lse);
++          const float previous = exp2f(old_lse - peak), current = exp2f(stripe_lse - peak);
++          const float sum = previous + current;
++          old_weight = previous / sum;
++          new_weight = current / sum;
++          scale_or_merge.normalizer[target] = peak + log2f(sum);
++        }
++        old_weight = __shfl_sync(0xffffffff, old_weight, 0, 4);
++        new_weight = __shfl_sync(0xffffffff, new_weight, 0, 4);
++        if (valid) {
++#pragma unroll
++          for (uint32_t fv = 0; fv < num_tiles_v; ++fv) {
++#pragma unroll
++            for (uint32_t half_tile = 0; half_tile < 2; ++half_tile) {
++              const uint32_t channel = fv * 16 + half_tile * 8 + (lane_id & 3) * 2;
++              float2* ptr = reinterpret_cast<float2*>(scale_or_merge.output + size_t(target) * head_dim + channel);
++              const float2 previous = *ptr;
++              const uint32_t r = half_tile * 4 + upper * 2;
++              const half2 rounded = __floats2half2_rn(RO[fq][fv][r], RO[fq][fv][r + 1]);
++              const float2 stripe = __half22float2(rounded);
++              *ptr = make_float2(fmaf(new_weight, stripe.x, __fmul_rn(old_weight, previous.x)),
++                                 fmaf(new_weight, stripe.y, __fmul_rn(old_weight, previous.y)));
++            }
++          }
++        }
++      }
++    }
++    return;
++  }
++
+   // save the result to shared memory
+   uint32_t smem_O_row_base = get_warp_idx_q<num_warps_q, num_warps_k>() * WARP_Q + lane_id / 4;
+ #pragma unroll
+@@ -696,7 +755,7 @@ __global__ void qk_int_sv_f8_attn_kernel(int8_t *__restrict__ Q, int8_t *__restr
+     uint32_t fq = (lane_id % 4) / 2;
+     uint32_t k = (lane_id % 4) % 2;
+ 
+-    if (lse_idx < qo_len)
++    if (fq < num_tiles_q && lse_idx < qo_len)
+     {
+       lse_lane_ptr[0] = (math::ptx_log2(d[fq][k]) + m[fq][k]);
+     }
+diff --git a/csrc/utils.cuh b/csrc/utils.cuh
+index ca83d2c..80f3ad1 100644
+--- a/csrc/utils.cuh
++++ b/csrc/utils.cuh
+@@ -15,7 +15,6 @@
+  */
+ 
+ #pragma once
+-#include <torch/extension.h>
+ 
+ #define CHECK_CUDA(x) \
+   TORCH_CHECK(x.is_cuda(), "Tensor " #x " must be on CUDA")

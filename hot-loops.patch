@@ -1,0 +1,19 @@
+--- a/src/program/inkling_main.cpp
++++ b/src/program/inkling_main.cpp
+@@ -576,6 +576,16 @@
+     auto fill_quotas = [&](size_t budget) {
+         q.assign(h.n_phys, 0);
+         size_t used = 0;
++        // For the million-token configuration, avoid fetching the same cold weights
++        // over PCIe on each of the three visits to the loop body.
++        if (const char* policy = std::getenv("INKLING_HOT_LOOPS"); policy && std::atoi(policy) == 1) {
++            for (int l : order) {
++                const size_t bytes = bgu[l] + bdn[l];
++                q[l] = static_cast<int>(std::min<size_t>(NE, (budget - used) / bytes));
++                used += static_cast<size_t>(q[l]) * bytes;
++            }
++            return used;
++        }
+         for (bool more = true; more;) {
+             more = false;
+             for (int l : order) {

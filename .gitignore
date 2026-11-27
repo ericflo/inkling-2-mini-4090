@@ -1,0 +1,53 @@
+# Downloads and build products created by setup.sh
+/.tools/
+/models/
+/vendor/
+/build/
+/build-*/
+CMakeUserPresets.json
+compile_commands.json
+*.o
+*.so
+*.a
+*.gguf
+*.ninfer
+*.safetensors
+
+# Benchmark runs can contain prompts, source checkouts and full Pi sessions
+/logs/
+*.log
+*.jsonl
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite*
+*.u32
+*.f32
+*.i32
+
+# Python environments and tool caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local agent state, credentials and workstation settings
+.pi/
+.codex/
+.claude/
+.env
+.env.*
+.envrc
+.npmrc
+.netrc
+.ssh/
+.aws/
+*.pem
+*.key
+.vscode/
+.idea/
+.DS_Store
+*~
+*.swp

@@ -1,0 +1,42 @@
+--- a/src/program/inkling_main.cpp
++++ b/src/program/inkling_main.cpp
+@@ -3090,12 +3090,24 @@
+             static const bool nll_only = std::getenv("XOLOTL_INKLING_DUMP_NLL") != nullptr;
+             if (nll_only) {
+                 std::vector<float> part, nll;
++                std::vector<int32_t> greedy;
++                const size_t score_from = dump_tail > 0 && static_cast<size_t>(dump_tail) < ids.size()
++                                          ? ids.size() - static_cast<size_t>(dump_tail) : 0;
+                 for (size_t p = 0; p < ids.size();) {
+-                    const int T = dchunk((int64_t) p, (int64_t) (ids.size() - p));
++                    int T = dchunk((int64_t) p, (int64_t) (ids.size() - p));
++                    if (p < score_from) {
++                        // dchunk stops at the tail boundary. Keep only the cache and a single logit row.
++                        forward(m, ids.data() + p, T, (int64_t) p, 1, part, nullptr, nullptr);
++                        p += T;
++                        continue;
++                    }
++                    if (dump_tail > 0) T = std::min(T, 128);
+                     forward(m, ids.data() + p, T, (int64_t) p, T, part, nullptr, nullptr);
+                     for (int t = 0; t < T && p + t + 1 < ids.size(); ++t) {
+                         const float* r = part.data() + (size_t) t * n_vocab;
+-                        const float mx = *std::max_element(r, r + n_vocab);
++                        const float* best = std::max_element(r, r + n_vocab);
++                        const float mx = *best;
++                        if (dump_tail > 0) greedy.push_back(static_cast<int32_t>(best - r));
+                         double se = 0.0;
+                         for (int v = 0; v < n_vocab; ++v) se += std::exp((double) r[v] - mx);
+                         nll.push_back((float) (mx + std::log(se) - r[ids[p + t + 1]]));
+@@ -3106,6 +3118,12 @@
+                 if (!f) die("cannot write " + out_dir + "/nll.f32");
+                 std::fwrite(nll.data(), sizeof(float), nll.size(), f);
+                 std::fclose(f);
++                if (dump_tail > 0) {
++                    FILE* g = std::fopen((out_dir + "/greedy.i32").c_str(), "wb");
++                    if (!g) die("cannot write greedy.i32");
++                    std::fwrite(greedy.data(), sizeof(int32_t), greedy.size(), g);
++                    std::fclose(g);
++                }
+                 std::fprintf(stderr, "xolotl-inkling: %zu tokens in %.0f ms (nll)\n", ids.size(), ms_since(t0));
+                 return 0;
+             }
