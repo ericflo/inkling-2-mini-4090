@@ -21,4 +21,20 @@ cd inkling-2-mini-4090
 ./run.sh
 ```
 
-The server listens at `http://127.0.0.1:18422/v1` and serves model ID `inkling-2-mini`. To use Pi, open a second terminal in the checkout you want it to work on and run `/path/to/inkling-2-mini-4090/pi.sh`. Run `./run.sh --help` for the other profiles, including the 524,288- and 1,048,576-token configurations.
+The server listens at `http://127.0.0.1:18422/v1`. Run `./run.sh --help` for other profiles, including the 524,288- and 1,048,576-token configurations.
+
+## Connect stock Pi
+
+The default server launch registers the active model in Pi’s `~/.pi/agent/models.json`. In any checkout, run `pi` and select **inkling-4090/inkling-2-mini** with `/model`. You can also select it on the command line.
+
+```sh
+pi --model inkling-4090/inkling-2-mini
+```
+
+Use `/thinking` for off, minimal, low, medium, high, xhigh or max. Inkling gives xhigh and max the same effort (0.99). This configuration takes text input.
+
+Inspect the active configuration with `curl -s http://127.0.0.1:18422/v1/models/inkling-2-mini`. The model card lists `supported_reasoning_efforts`, `context_window` and `max_output_tokens`. Input and output share the context. Xolotl also reserves eight tokens, so a prompt of 200,000 tokens in a 262,144-token window leaves 62,136 tokens for the reply.
+
+On the default loopback address, switching server profiles refreshes the Pi entry. Reopen `/model` in an existing Pi session to reload it. For another port, start the server with `INKLING_REGISTER_PI=1 PORT=18500 ./run.sh`. Set `INKLING_REGISTER_PI=0` to skip registration.
+
+For Pi on another machine, `python3 pi_config.py --print` prints the stock provider definition for the running server. Copy the `inkling-4090` entry into the client’s `models.json` under `providers` and set `baseUrl` to the address the client uses. Refresh that entry if you change the server’s context. Custom OpenAI-compatible providers in Pi 1.6.1 read these settings from `models.json`. [Pi model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint)

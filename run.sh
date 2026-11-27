@@ -151,6 +151,14 @@ try:
 except OSError as error:
     sys.exit(f"Cannot bind {host}:{port}: {error}")
 PYPORT
+# Stock Pi reads custom providers from models.json. Refresh the local entry as
+# this server becomes ready. Isolated benchmark ports keep their own Pi state.
+register_pi=${INKLING_REGISTER_PI:-auto}
+if [[ $register_pi == 1 || ($register_pi == auto && $port == 18422 && $host == 127.0.0.1) ]]; then
+    client_host=$host
+    case "$host" in 0.0.0.0) client_host=127.0.0.1 ;; ::) client_host='[::1]' ;; *:*) client_host="[$host]" ;; esac
+    INKLING_URL="http://$client_host:$port/v1" python3 "$root/pi_config.py" --wait-for-server "$$" &
+fi
 history=0
 if [[ $engine == xolotl ]]; then history=${INKLING_LOOKUP_DRAFT:-0}; fi
 printf 'Inkling 2 Mini | %s | context %s | KV %s | chunk %s | DSpark %s | history draft %s\n' "$engine" "$CTX" "$KV" "$CHUNK" "$DRAFT" "$history" >&2

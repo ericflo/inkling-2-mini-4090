@@ -1,0 +1,79 @@
+diff --git a/src/serve/generation_service.h b/src/serve/generation_service.h
+index 525be01..fe877c7 100644
+--- a/src/serve/generation_service.h
++++ b/src/serve/generation_service.h
+@@ -116,6 +116,9 @@ public:
+     explicit GenerationService(ServeOptions options, LoadProgress load_progress = {});
+ 
+     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
++    [[nodiscard]] const PromptCapabilities& prompt_capabilities() const noexcept {
++        return prompt_capabilities_;
++    }
+ 
+     [[nodiscard]] RequestLimits request_limits() const noexcept {
+         return {.default_max_tokens       = options_.default_max_tokens,
+diff --git a/src/serve/http_server.cpp b/src/serve/http_server.cpp
+index fd3a84b..5998d83 100644
+--- a/src/serve/http_server.cpp
++++ b/src/serve/http_server.cpp
+@@ -1641,13 +1641,18 @@ void HttpServer::attach(GenerationService& service) {
+     public_model_id_               = resolve_public_model_id(options_, load.model_id);
+     adapter_names_.clear();
+     adapter_model_ids_.clear();
+-    openai_models_ = {{public_model_id_, options_.max_context, service.media_enabled()}};
++    const auto chat_model = [&](const std::string& id) {
++        return OpenAIModel{.id = id,
++                           .context_window = options_.max_context,
++                           .vision = service.media_enabled(),
++                           .prompt_capabilities = service.prompt_capabilities()};
++    };
++    openai_models_ = {chat_model(public_model_id_)};
+     for (const ninfer::LoraAdapterInfo& adapter : load.lora_adapters) {
+         if (adapter.kind != ninfer::LoraAdapterKind::Generative) { continue; }
+         adapter_names_.push_back(adapter.name);
+         adapter_model_ids_.push_back(public_model_id_ + "-" + adapter.name);
+-        openai_models_.push_back(
+-            {adapter_model_ids_.back(), options_.max_context, service.media_enabled()});
++        openai_models_.push_back(chat_model(adapter_model_ids_.back()));
+     }
+     decision_models_.emplace(load.lora_adapters);
+     for (const auto& adapter : decision_models_->adapters()) {
+diff --git a/src/serve/openai_schema.cpp b/src/serve/openai_schema.cpp
+index 56c9237..b54af08 100644
+--- a/src/serve/openai_schema.cpp
++++ b/src/serve/openai_schema.cpp
+@@ -932,7 +932,21 @@ static Json model_object(const OpenAIModel& model, std::int64_t created) {
+     payload["supported_endpoints"] =
+         model.decisions ? Json::array({"/v1/decisions"})
+                         : Json::array({"/v1/chat/completions", "/v1/responses", "/v1/messages"});
+-    if (model.decisions) { payload["max_state_tokens"] = model.max_state_tokens; }
++    if (model.decisions) {
++        payload["max_state_tokens"] = model.max_state_tokens;
++    } else {
++        payload["max_output_tokens"] = model.context_window;
++        Json levels = Json::array();
++        const auto& caps = model.prompt_capabilities;
++        if (caps.enable_thinking) { levels.push_back("none"); }
++        for (auto level : {ReasoningEffort::Minimal, ReasoningEffort::Low, ReasoningEffort::Medium,
++                           ReasoningEffort::High, ReasoningEffort::XHigh, ReasoningEffort::Max}) {
++            if (caps.reasoning_effort.supports(level)) {
++                levels.push_back(std::string(requested_reasoning_effort_name(level)));
++            }
++        }
++        payload["supported_reasoning_efforts"] = std::move(levels);
++    }
+     return payload;
+ }
+ 
+diff --git a/src/serve/openai_schema.h b/src/serve/openai_schema.h
+index e07a759..23f06be 100644
+--- a/src/serve/openai_schema.h
++++ b/src/serve/openai_schema.h
+@@ -96,6 +96,7 @@ struct OpenAIModel {
+     bool vision                    = false;
+     bool decisions                 = false;
+     std::uint32_t max_state_tokens = 0;
++    PromptCapabilities prompt_capabilities{};
+ };
+ 
+ // A decision adapter's model object. The lane context bounds both the target's declared

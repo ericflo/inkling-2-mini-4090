@@ -30,14 +30,16 @@ These profiles keep eight-bit global keys and values and FP16 sliding attention.
 The benchmark harness uses the same GPU as the local server. Outside an exclusive benchmark, start Pi from the repository you want it to explore.
 
 ```sh
-/path/to/inkling-2-mini-4090/pi.sh
+pi --model inkling-4090/inkling-2-mini
 ```
 
 Run `./run.sh` from the root of this project. Stop the running server before switching profiles. Use `PROFILE=code ./run.sh` for the mixed-cache drafter that generated 625 cached coding tokens at 110.4 tokens/s. `PROFILE=long` selects 524,288 tokens and `PROFILE=max` selects 1,048,576.
 
-The launcher registers the local endpoint in Pi’s standard models.json and invokes the installed Pi CLI. Pi controls its own reasoning, tools, reply allowances and compaction.
+The default server launch registers its capabilities in Pi’s standard `models.json`. Pi controls its own reasoning, tools, reply allowances and compaction. The benchmark harness also has a `pi.sh` wrapper for isolated sessions.
 
 The API endpoint is `http://127.0.0.1:18422/v1` and the model ID is `inkling-2-mini`. The provider advertises the window reported by the server. Pi’s ordinary command-line options and existing preferences apply.
+
+The measurements below predate the correction to named thinking levels. In those Xolotl runs, an explicit `minimal` request disabled thinking and `high` selected 0.99. Those requests now select the Inkling template’s 0.1 and 0.9, respectively.
 
 ## November 26 optimization log
 

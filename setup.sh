@@ -17,6 +17,15 @@ checkout() {
     fi
     [[ $(git -C "$dir" rev-parse HEAD) == "$rev" ]]
 }
+apply_once() {
+    local tree=$1 patch=$2
+    # The llama.cpp tarball has no .git directory of its own.
+    local GIT_CEILING_DIRECTORIES="$root/vendor"
+    export GIT_CEILING_DIRECTORIES
+    if ! git -C "$tree" apply --reverse --check "$root/$patch" 2>/dev/null; then
+        git -C "$tree" apply "$root/$patch"
+    fi
+}
 # Reuse the installed Pi binary on this workstation. A new checkout can keep Pi private to the launcher.
 if ! command -v pi >/dev/null && [[ ! -x .tools/pi/node_modules/.bin/pi ]]; then
     npm install --no-audit --no-fund --prefix "$root/.tools/pi" '@earendil-works/pi-coding-agent@1.6.1'
@@ -29,26 +38,19 @@ if [[ $engine != xolotl ]]; then
         curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/2.10.0 | tar -xj -C .tools bin/micromamba
         MAMBA_ROOT_PREFIX="$root/.tools/mamba" .tools/bin/micromamba create -y -p "$root/.tools/media" -f media-linux-64.lock
     fi
+    apply_once vendor/ninfer ninfer-model-metadata.patch
     ./build-native.sh
     .venv/bin/hf download tensorninja2/Inkling-2-Mini-NInfer inkling2_mini.ninfer --revision 8334fc8b0681e3940ffc29f0308a502b2d66f8bd --local-dir models
     echo '32c785c7d7f91a4445103d8ca5612ca124b859df9378c20494e9c1696ed3c92a  models/inkling2_mini.ninfer' | sha256sum -c
 fi
 if [[ $engine != native ]]; then
     checkout https://github.com/Indras-Mirror/Xolotl vendor/xolotl b23abcdc07e0120b31677c4a67c65f438087ce4d
-    apply_once() {
-        local tree=$1 patch=$2
-        # The llama.cpp tarball has no .git directory of its own.
-        local GIT_CEILING_DIRECTORIES="$root/vendor"
-        export GIT_CEILING_DIRECTORIES
-        if ! git -C "$tree" apply --reverse --check "$root/$patch" 2>/dev/null; then
-            git -C "$tree" apply "$root/$patch"
-        fi
-    }
     if ! git -C vendor/xolotl apply --reverse --check "$root/xolotl-ada.patch" 2>/dev/null; then
         for patch in k4v4.patch hot-loops.patch nll-tail.patch xolotl-ada.patch; do
             apply_once vendor/xolotl "$patch"
         done
     fi
+    apply_once vendor/xolotl xolotl-model-metadata.patch
     kiln_rev=c0898db64747c88b823a6d9ff3998b43348b0f56
     if [[ ! -f vendor/kiln-fa/.inkling-revision || $(<vendor/kiln-fa/.inkling-revision) != "$kiln_rev" ]]; then
         mkdir -p vendor/kiln-fa

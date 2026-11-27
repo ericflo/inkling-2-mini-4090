@@ -1,0 +1,96 @@
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -208,6 +208,10 @@
+     EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
+     _NUMERIC_EFFORT = family == "deepseek41"
+     _FRACTION_EFFORT = family in ("inkling2", "inkling2_loop")
++    if _FRACTION_EFFORT:
++        from serve.inkling import EFFORT_LEVELS
++        EFFORT.update({name: name for name, value in EFFORT_LEVELS.items() if value > 0})
++        EFFORT["maximum"] = "max"
+ 
+ 
+ def effort_kwargs(value) -> dict:
+--- a/serve/inkling.py
++++ b/serve/inkling.py
+@@ -57,7 +57,7 @@
+ 
+ 
+ # ------------------------------------------------------------------------------------------------ render
+-_EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
++EFFORT_LEVELS = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
+ 
+ 
+ def effort_value(reasoning_effort) -> float:
+@@ -66,9 +66,9 @@
+         return 0.9
+     if isinstance(reasoning_effort, str):
+         key = reasoning_effort.strip()
+-        if key not in _EFFORT:
++        if key not in EFFORT_LEVELS:
+             raise ValueError(f"Unknown reasoning_effort: {reasoning_effort}")
+-        return _EFFORT[key]
++        return EFFORT_LEVELS[key]
+     num = float(reasoning_effort)
+     if not 0.0 <= num <= 0.99:
+         raise ValueError("reasoning_effort must be in [0.0, 0.99]")
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -59,7 +59,7 @@
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
+ from typing import Iterator, Protocol
+-from urllib.parse import parse_qs, urlsplit
++from urllib.parse import parse_qs, unquote, urlsplit
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / "tools"))
+@@ -9195,13 +9195,18 @@
+                 for k in ("started", "first_token"):
+                     s.pop(k, None)
+                 self._json(200, s)
+-            elif path in ("/v1/models", "/models"):
++            elif path in ("/v1/models", "/models") or path.startswith("/v1/models/"):
+                 if self._authorized():
+                     loaded = svc.loaded()
+                     model = {"id": svc.model, "object": "model", "status": {"value": "loaded"},
+                              "meta": {"n_ctx": svc.reported_ctx()},
+                              "architecture": {"input_modalities": ["text", "image"] if svc.vision is not None else ["text"],
+                                               "output_modalities": ["text"]}}
++                    if svc.family in ("inkling2", "inkling2_loop"):
++                        from serve.inkling import EFFORT_LEVELS
++                        ctx = model["meta"]["n_ctx"]
++                        model.update(context_window=ctx, max_output_tokens=max(0, ctx - CTX_SLACK),
++                                     supported_reasoning_efforts=list(EFFORT_LEVELS))
+                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
+                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
+                         loaded = True
+@@ -9212,7 +9217,15 @@
+                     if svc.images is not None:            # the image model: POST /v1/images/generations
+                         data.append({"id": svc.images.model, "object": "model", "status": {"value": "loaded"},
+                                      "architecture": {"input_modalities": ["text"], "output_modalities": ["image"]}})
+-                    self._json(200, {"object": "list", "data": data})
++                    if path.startswith("/v1/models/"):
++                        model_id = unquote(path[len("/v1/models/"):])
++                        found = next((entry for entry in data if entry["id"] == model_id), None)
++                        if found is None:
++                            self._json(404, {"error": {"message": "model not found"}})
++                        else:
++                            self._json(200, found)
++                    else:
++                        self._json(200, {"object": "list", "data": data})
+             elif path == "/props":
+                 if self._authorized():
+                     self._props()
+diff --git a/tests/test_inkling_serve.py b/tests/test_inkling_serve.py
+index f073b23..15f8d72 100644
+--- a/tests/test_inkling_serve.py
++++ b/tests/test_inkling_serve.py
+@@ -255,6 +255,7 @@ class FamilyHookTest(unittest.TestCase):
+         svc = Service.__new__(Service)
+         svc.tok = type("Tok", (), {"special_ids": {"eos": 200006}})()
+         svc.set_family(family)
++        self.addCleanup(svc.set_family, None)
+         return svc
+ 
+     def test_family_sets_the_parser_and_end_token(self):
