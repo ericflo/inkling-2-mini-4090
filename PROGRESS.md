@@ -9,12 +9,12 @@
 
 ## Current research
 
-**Checking text parity and the two launch modes.** The long screenshot tests passed, including a stock Pi session with an attached source tree. We are replaying eight recorded Pi turns against the prior text worker and the image-enabled worker to check whether the memory changes affected text output. We are also checking stock Pi’s image input through the four-lane launcher.
+**The remaining image bottleneck is encoding a fresh 4K screenshot while a long history occupies the card.** The same size took 1.07 s in the encoder-only test and 5.69 s after a 259K conversation. Temporarily lending more of the live cache’s VRAM to the image encoder is the next hypothesis. The shipped memory optimization already releases invalidated cache pages when the conversation changes. The launcher and stock Pi verification runs are complete.
 <!-- end-catch-up -->
 
 ## Images and simultaneous clients
 
-A label rendered into a PNG is the only source of the answer in the image tests. The first launcher read the labels on both 640×480 pictures, detected a same-size replacement and selected the requested picture in a two-image conversation. Stock Pi also read a 3840×2160 attachment. The raw HTTP test sent that same file through Inkling’s 4,080-row path. Pi may resize its attachments before sending them.
+A label rendered into a PNG is the only source of the answer in the image tests. The first image-enabled launcher read the labels on both 640×480 pictures, detected a same-size replacement and selected the requested picture in a two-image conversation. Stock Pi also read a 3840×2160 attachment. The raw HTTP test sent that same file through Inkling’s 4,080-row path. Pi may resize its attachments before sending them.
 
 | Isolated RTX 4090 image encode | Original median | Updated median | Embedding comparison |
 |---|---:|---:|---|
@@ -45,7 +45,11 @@ Stock Pi independently attached a 1080p screenshot and a source snapshot. At **2
 
 **Four-way continuous batching.** With `PROFILE=batched ./run.sh`, NInfer schedules four independent conversation states, sharing 262,144 KV positions across the server. During 19 half-second telemetry intervals with a full four-row decode batch, aggregate decoding ranged from 175.1 to 204.8 tokens/s (median 190.9). All four requests completed, generating 481–954 tokens each. The entire burst returned 2,715 output tokens in 18.54 s, about 146 aggregate tokens/s including startup of the requests and the tail as shorter replies finished. These prompts had 34 tokens each. This is a short-context throughput measurement. The same server read a fresh 640×480 screen label in 1.15 s.
 
+A second run through the shipped launcher returned HTTP 200 to all four clients and sustained a median 183.6 aggregate output tokens/s across 21 fully occupied intervals. The same run read the image over HTTP. Stock Pi also returned the correct label, after choosing to inspect local files with tools.
+
 On this shared desktop, 512-row prefill and four-lane CUDA graph reservation exceeded the memory planner’s budget. The working launch used 256-row prefill, eager execution, a rotated four-bit KV cache and dynamic vision. It reported 389.67 MiB of free device memory after startup. One long sequence can consume most of the shared pool, and a fresh image also needs room for the encoder lease. Use a proxy limit of four for this profile and one for the default full-Q8 single-session profile.
+
+**Text replay on the installed binary.** Two fresh servers ran the same eight recorded Pi turns, first with the previous text-only executable, then with the installed image-enabled release. They returned **8/8 identical response hashes**, covering reasoning, tool-call arguments and 796 generated tokens. Both read 239,225 tokens cold and then reused the same seven prefixes. Wall time was 57.66 s for the previous executable and 57.27 s for this release. After serving an image, the installed release repeated the replay and matched the same **8/8** hashes. An intermediate development executable had matched 4/8 in a mixed-history run. The existing deterministic text replay has a fixed 128-token comparison horizon. The Pi image sessions above used the client’s normal settings.
 
 To repeat the image and concurrency probes, run these commands against the corresponding local server. The image probe uses the pinned source corpus from setup. Its follow-up check requires a hit across the original image and a miss when the pixels change.
 

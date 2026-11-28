@@ -4,6 +4,8 @@ Run Inkling 2 Mini with a **262,144-token context on a single 24 GB RTX 4090**. 
 
 | Workload | Measured result |
 | --- | --- |
+| Read a 4K screenshot with a near-full context | **261,320 input tokens**, correct image label, **23,974 MiB** peak sampled board usage. |
+| Follow up on a screenshot in a 259K-token session | **0.33 s** to first token, with **259,360 tokens** reused. |
 | Repair a bug across a 42-file code review | Stock Pi passed **18/18 checks in 234.46 s**. The session peaked at 245,363 input tokens and compacted once. |
 | Read a 68-file attachment from a cold cache | Up to **5,584 input tokens/s** on a 247,361-token request. |
 | Generate code with a 259K-token history already cached | **121.4 output tokens/s** over a 725-token reply with the optional Q8 neural drafter. |
