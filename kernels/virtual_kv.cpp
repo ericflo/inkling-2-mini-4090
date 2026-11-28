@@ -63,6 +63,23 @@ struct TensorMapping {
         const size_t end=std::min(reserved-granularity,round_up(std::min<size_t>(rows,tensor->ne[2])*tensor->nb[2],granularity));
         if(end>prefix) {map(prefix,end-prefix);prefix=end;}
     }
+    size_t discard_suffix(size_t rows) {
+        const size_t keep = round_up(rows * tensor->nb[2], granularity);
+        const size_t before = prefix;
+        // Entry zero is the permanent mapping used by ggml for quantization padding.
+        // Later entries are contiguous, in increasing order. Unmap whole allocations.
+        while (mappings.size() > 1) {
+            const auto [start, bytes] = mappings.back();
+            const size_t offset = start - address;
+            if (offset < keep) break;
+            // This is optional reclamation. On a driver refusal, keep the mapping
+            // recorded and let normal cache growth handle the remaining buffers.
+            if (cuMemUnmap(start, bytes) != CUDA_SUCCESS) break;
+            prefix = offset;
+            mappings.pop_back();
+        }
+        return before - prefix;
+    }
 };
 struct Cache final:VirtualKvCache {
     std::vector<std::unique_ptr<TensorMapping>> tensors;
@@ -75,6 +92,16 @@ struct Cache final:VirtualKvCache {
         const size_t next=round_up(rows,row_step);
         for(const auto& t:tensors)t->ensure(next);
         valid=next;
+    }
+    void discard_suffix(int64_t retained_rows) override {
+        // Small rewinds are common when Pi re-renders the previous reply.
+        // A large rewind makes GiBs of obsolete allocations available to the next prompt.
+        if (valid - retained_rows < 65536) return;
+        checked(cuCtxSynchronize(), "finish using the previous cache");
+        valid = round_up(retained_rows, row_step);
+        size_t freed = 0;
+        for (const auto& t : tensors) freed += t->discard_suffix(valid);
+        if (freed) std::fprintf(stderr, "released %zu MiB of obsolete visual history KV\n", freed >> 20);
     }
 };
 }

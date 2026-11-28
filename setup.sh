@@ -54,6 +54,7 @@ if [[ $engine != native ]]; then
         apply_once vendor/xolotl xolotl-model-metadata.patch
         apply_once vendor/xolotl xolotl-vision.patch
     fi
+    apply_once vendor/xolotl xolotl-image-kv.patch
     kiln_rev=c0898db64747c88b823a6d9ff3998b43348b0f56
     if [[ ! -f vendor/kiln-fa/.inkling-revision || $(<vendor/kiln-fa/.inkling-revision) != "$kiln_rev" ]]; then
         mkdir -p vendor/kiln-fa

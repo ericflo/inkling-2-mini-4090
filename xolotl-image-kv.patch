@@ -1,0 +1,10 @@
+--- a/src/program/inkling_main.cpp
++++ b/src/program/inkling_main.cpp
+@@ -4536,6 +4536,7 @@
+                     if(fed.empty() && !geni && first_media==ids.size())resume=disk_prefix.restore(m,ids);
+                 }
+             }
++            if (m.virtual_kv && (geni || fed_media != SIZE_MAX)) m.virtual_kv->discard_suffix(resume);
+         } catch (const std::exception& e) { std::printf("ERR %s\n", e.what()); std::fflush(stdout); continue; }
+         fed.assign(ids.begin(), ids.begin() + (long) resume);
+         bool spec_ok = false;
