@@ -5,12 +5,39 @@
 
 **262,144-token context on one RTX 4090.** Stock Pi completed the **42-file repair in 234.46 s** at **245,363 input tokens**, passing all 18 checks. Pi compacted its history once. The fastest fresh read of the 68-file attachment was **5,584 tokens/s** on 247,361 actual input tokens. Reopening the checkout with 247,360 saved tokens took **6.89–27.23 s** from request to first token across 3 fresh server processes.
 
+**Images at 259K.** On a follow-up about the same screenshot, the updated worker reused 259,322 of 259,331 input tokens. Time to first token fell from **83.39 s to 0.46 s**. Both runs read the correct label from the original screenshot and answered the follow-up correctly.
+
 **Independent stock Pi exploration:** 16 completed runs reached 258,455–262,131 input tokens. None produced all nine answers and five citation groups. The full tool results and Pi's response limits were preserved.
 
 ## Current research
 
-**Images in the default launcher.** We are testing the model’s F16 image encoder with the existing 262,144-token Q8 profile. It can transfer its weights to the GPU only when a new picture arrives. We will measure a cold image, repeated screenshots and an image in a nearly full context to see how much VRAM and time each costs.
+**Memory pressure and proxy concurrency.** We are testing a new 4K image after a long session and an image returned by Pi’s file reader. The encoder can release the language model’s temporary GPU buffers before reading fresh pixels. Xolotl handled four connected clients with one active generation and three waiters. A second installed engine, NInfer, has batched decoding. We are checking how much context it can serve with four lanes and images on this card.
 <!-- end-catch-up -->
+
+## Images and simultaneous clients
+
+A label rendered into a PNG is the only source of the answer in the image tests. The first launcher read the labels on both 640×480 pictures, detected a same-size replacement and selected the requested picture in a two-image conversation. Stock Pi also read a 3840×2160 attachment. The raw HTTP test sent that same file through Inkling’s 4,080-row path. Pi may resize its attachments before sending them.
+
+| Isolated RTX 4090 image encode | Original median | Updated median | Embedding comparison |
+|---|---:|---:|---|
+| 640×480, 192 rows | 236 ms | 118 ms | Byte-identical |
+| 1920×1080, 1,296 rows | 285 ms | 207 ms | Byte-identical |
+| 3840×2160, 4,080 rows | 1,090 ms | 1,068 ms | Byte-identical |
+
+Each column is the median of three encodes per size with the language model unloaded. The new encoder reads weights directly from a file mapping and releases both its GPU weights and its scratch space after the picture. These times exclude HTTP and language generation.
+
+**Multi-turn image history.** Both servers used the same source snapshot and image files, normal reasoning and their ordinary output allowance. Sampled reply lengths varied. Time to first token includes server-side preparation and prefill.
+
+| Image turn | Original cached tokens | Updated cached tokens | Original first token | Updated first token |
+|---|---:|---:|---:|---:|
+| First screenshot with 259K source tokens | 0 | 0 | 46.45 s | 47.35 s |
+| Same screenshot, follow-up question | 0 | 259,322 | 83.39 s | 0.46 s |
+| Replace first screenshot with a new label | 0 | 0 | 115.42 s | 72.63 s |
+| Append a second screenshot | 0 | 259,310 | 132.03 s | 1.12 s |
+
+Each final answer contained the expected label. Swapping the first image correctly forced a fresh read. Unchanged image rows can reuse the live cache or its recurrent checkpoint after a byte-for-byte comparison. Image histories stay out of the text-only disk and host branch caches. Pi’s ordinary file reader also returned a PNG successfully, and the model read both parts of its label.
+
+**Proxy concurrency.** Four simultaneous text requests to the initial Xolotl image server all returned HTTP 200. One ran while three waited. They finished at 9.01, 12.77, 19.00 and 25.36 s from dispatch, including their different-length replies. Use one active upstream request if the proxy queues clients. Four upstream connections also work if those clients can wait. Set `./run.sh --max-queue 3` to bound the server at one active plus three waiting calls.
 
 **Run Pi against Inkling 2 Mini with a 262,144-token window on one 24 GB RTX 4090.** The [README](README.md) covers installation and the first launch.
 

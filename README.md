@@ -39,6 +39,8 @@ pi --model inkling-4090/inkling-2-mini @screenshot.png "What does the error dial
 
 For an existing installation, rerun `./setup.sh` once to install the hash-verified F16 image projector and update the engine. Restart `./run.sh` and reopen Pi’s model selector. The GPU encodes new images on demand. `VISION=cpu ./run.sh` selects CPU encoding and `VISION=off ./run.sh` serves text only.
 
+The default worker generates one response at a time. Set the proxy to **one active upstream request** if the proxy owns the queue. A limit of four admits three waiters while one request runs. To bound the server queue itself, `./run.sh --max-queue 3` allows one active and three waiting.
+
 Inspect the active configuration with `curl -s http://127.0.0.1:18422/v1/models/inkling-2-mini`. The model card lists `supported_reasoning_efforts`, `context_window` and `max_output_tokens`. Input and output share the context. Xolotl also reserves eight tokens, so a prompt of 200,000 tokens in a 262,144-token window leaves 62,136 tokens for the reply.
 
 On the default loopback address, switching server profiles refreshes the Pi entry. Reopen `/model` in an existing Pi session to reload it. For another port, start the server with `INKLING_REGISTER_PI=1 PORT=18500 ./run.sh`. Set `INKLING_REGISTER_PI=0` to skip registration.

@@ -1,0 +1,269 @@
+--- a/src/program/inkling_main.cpp
++++ b/src/program/inkling_main.cpp
+@@ -4320,7 +4320,8 @@
+     // the image token: the chat template writes `<|content_image|>` then one `<|unused_200054|>` per encoder row
+     const std::vector<int32_t> media_ids = token_ids_named(m, {"<|unused_200054|>"});
+     auto is_media = [&](int32_t t) { return std::find(media_ids.begin(), media_ids.end(), t) != media_ids.end(); };
+-    size_t fed_media = SIZE_MAX;  // the first image token the state has read (its rows are not in `fed`)
++    size_t fed_media = SIZE_MAX;
++    std::vector<float> fed_image_rows;  // pixel embeddings paired with the current KV history
+     std::vector<float> lg;
+     std::string line;
+     const size_t need_mib = (m.weight_bytes >> 20) + (m.state_bytes >> 20) + 1200;
+@@ -4365,6 +4366,17 @@
+             out = line.substr(sp + 1);
+             const auto t0 = Clock::now();
+             std::string verr;
++            // The image tower and language graphs run serially on the same card.
++            // Reclaim disposable workspaces before a new encode on a crowded GPU.
++            if (vision_device != "cpu" && vram_free_mib() < 2048) {
++                ggml_backend_sched_synchronize(m.sched);
++                drop_graph(m);
++                ggml_backend_sched_free(m.sched);
++                for (auto& slot : m.vg) release_step_slot(slot);
++                release_far_attention();
++                ggml_backend_t backends[] = {m.gpu, m.cpu};
++                m.sched = ggml_backend_sched_new(backends, nullptr, 2, kGraphNodes, false, true);
++            }
+             const int rows = inkling_vision::encode(*vis, img, out, 0, verr);
+             if (rows <= 0) std::printf("ERR %s\n", verr.c_str());
+             else std::printf("OK %d %d 1 %.0f\n", rows, rows, ms_since(t0));
+@@ -4467,10 +4479,29 @@
+             const size_t lim = std::min(fed.size(), ids.size());
+             while (common < lim && fed[common] == ids[common]) ++common;
+         }
+-        // the state's token history does not carry the encoder rows: only reuse up to the first image token and up to
+-        // the first media token the state already read (a new picture with the same pad ids is a different prompt)
+-        common = std::min(common, first_media);
+-        common = std::min(common, fed_media);
++        // Image pad IDs encode position but not content. Reuse a visual prefix only
++        // while its actual FP32 inputs match. Text-only prompts need no row scan.
++        if (first_media < common && fed_media < common) {
++            const size_t width = m.hp.n_embd;
++            for (size_t i = first_media; i < common; ++i) {
++                if (media_row[i] < 0) continue;
++                const size_t offset = static_cast<size_t>(media_row[i]) * width;
++                if (offset + width > fed_image_rows.size() ||
++                    std::memcmp(media.data() + offset, fed_image_rows.data() + offset,
++                                width * sizeof(float)) != 0) {
++                    common = i;
++                    break;
++                }
++            }
++        } else {
++            common = std::min({common, first_media, fed_media});
++        }
++        // Checkpoints beyond a divergent image can have identical pad IDs. Their
++        // recurrent snapshots cease to describe the global KV cells after a rewrite.
++        if (geni || fed_media != SIZE_MAX) {
++            cks.erase(std::remove_if(cks.begin(), cks.end(),
++                [common](const Ckpt& c) { return static_cast<size_t>(c.pos) > common; }), cks.end());
++        }
+         size_t resume = 0;
+         const DsparkSnap* ds_restored = nullptr;
+         try {
+@@ -4515,6 +4546,7 @@
+         }
+         std::vector<float> dt_pp;
+         fed_media = first_media < ids.size() ? first_media : SIZE_MAX;
++        fed_image_rows = std::move(media);
+ 
+         // ---- the prompt (a chunk whose compute buffer does not fit is read in halves)
+         std::vector<float> chunk_media, chunk_sel;
+@@ -4535,7 +4567,7 @@
+                     chunk_sel.assign(T, 0.0f);
+                     for (int t = 0; t < T; ++t)
+                         if (media_row[at + t] >= 0) {
+-                            std::memcpy(chunk_media.data() + (size_t) t * ne, media.data() + (size_t) media_row[at + t] * ne, (size_t) ne * sizeof(float));
++                            std::memcpy(chunk_media.data() + (size_t) t * ne, fed_image_rows.data() + (size_t) media_row[at + t] * ne, (size_t) ne * sizeof(float));
+                             chunk_sel[t] = 1.0f;
+                         }
+                     forward(m, ids.data() + at, T, (int64_t) at, 1, lg, nullptr, project ? &dt_pp : nullptr,
+--- a/src/program/inkling_vision.cpp
++++ b/src/program/inkling_vision.cpp
+@@ -26,6 +26,7 @@
+ #include <fcntl.h>
+ #include <stdexcept>
+ #include <sys/stat.h>
++#include <sys/mman.h>
+ #include <unistd.h>
+ #include <vector>
+ 
+@@ -57,13 +58,14 @@
+     std::string path;
+     int fd = -1;
+     size_t data_off = 0;
++    const uint8_t* mapped = nullptr;
++    size_t file_bytes = 0;
+     bool use_gpu = false;
+     ggml_backend_t gpu = nullptr, cpu = nullptr, dev = nullptr;
+ 
+     gguf_context* gctx = nullptr;     // keys + tensor metadata
+     ggml_context* wctx = nullptr;     // the weight tensors (no-alloc)
+     ggml_backend_buffer_t wbuf = nullptr;
+-    ggml_backend_sched_t sched = nullptr;
+ 
+     int n_embd = 0, n_head = 0, d_head = 0, n_layer = 0, patch = 0, merge = 0, grid = 0, n_out = 0;
+     float eps = 1e-5f;
+@@ -401,9 +403,14 @@
+     e->fd = ::open(mmproj.c_str(), O_RDONLY);
+     if (e->fd < 0) { err = "cannot open the mmproj " + mmproj; free(e); return nullptr; }
+     e->data_off = gguf_get_data_offset(e->gctx);
+-    ggml_backend_t bes[2] = {e->dev, e->cpu};
+-    e->sched = ggml_backend_sched_new(bes, nullptr, e->dev == e->cpu ? 1 : 2, 8192, false, true);
+-    e->graph_buf.resize((size_t) 96 << 20);   // graph tensors for the largest picture (4096 patches)
++    struct stat st{};
++    if (fstat(e->fd, &st) || st.st_size <= 0) {
++        err = "cannot determine the mmproj file size"; free(e); return nullptr;
++    }
++    e->file_bytes = static_cast<size_t>(st.st_size);
++    auto* mapped = mmap(nullptr, e->file_bytes, PROT_READ, MAP_PRIVATE, e->fd, 0);
++    if (mapped == MAP_FAILED) { err = "cannot map the image projector"; free(e); return nullptr; }
++    e->mapped = static_cast<const uint8_t*>(mapped);
+     return e;
+ }
+ 
+@@ -421,7 +428,7 @@
+ 
+ void free(Encoder* e) {
+     if (!e) return;
+-    if (e->sched) ggml_backend_sched_free(e->sched);
++    if (e->mapped) munmap(const_cast<uint8_t*>(e->mapped), e->file_bytes);
+     release_weights(*e);
+     if (e->fd >= 0) ::close(e->fd);
+     if (e->gctx) gguf_free(e->gctx);
+@@ -429,36 +436,49 @@
+     delete e;
+ }
+ 
+-int encode(Encoder& e, const std::string& image, const std::string& out, int max_tokens, std::string& err) {
+-    Img img;
+-    int rows = 0;
+-    if (!preprocess(image, max_tokens, img, err)) return 0;
++static int encode_pixels(Encoder& e, const Img& img, const std::string& out, ggml_backend_t device,
++                         bool& allocation_failed, std::string& err) {
+     auto align = [](int v) { return (v + kAlign - 1) / kAlign * kAlign; };
+     const int W = align(img.w), H = align(img.h);   // the 40-px grid, padded with -1 on the 0..255 scale
+-    rows = (W / kAlign) * (H / kAlign);
++    int rows = (W / kAlign) * (H / kAlign);
+     if (rows <= 0) { err = "the image produced no tokens"; return 0; }
+ 
+-    // ---- the weights of this picture (freed after)
++    // A scheduler retains its largest graph allocation across resets. Give the
++    // picture its own scheduler so text can use that VRAM immediately afterwards.
++    struct DeviceLease {
++        Encoder& enc;
++        ggml_backend_t device;
++        ggml_backend_sched_t sched;
++        ~DeviceLease() {
++            ggml_backend_synchronize(device);
++            ggml_backend_sched_free(sched);
++            release_weights(enc);
++        }
++    };
++    ggml_backend_t backends[] = {device, e.cpu};
++    DeviceLease lease{e, device, ggml_backend_sched_new(backends, nullptr, device != e.cpu ? 2 : 1, 8192, false, true)};
++    e.wbuf = ggml_backend_alloc_ctx_tensors(e.wctx, device);
+     if (!e.wbuf) {
+-        e.wbuf = ggml_backend_alloc_ctx_tensors(e.wctx, e.dev);
+-        if (!e.wbuf) { err = "cannot allocate the vision weights on the chosen backend"; return 0; }
+-        std::vector<uint8_t> tmp;
+-        for (ggml_tensor* t = ggml_get_first_tensor(e.wctx); t; t = ggml_get_next_tensor(e.wctx, t)) {
+-            const size_t nb = ggml_nbytes(t);
+-            const int tid = gguf_find_tensor(e.gctx, t->name);
+-            if (tid < 0) { ggml_backend_buffer_free(e.wbuf); e.wbuf = nullptr; err = std::string("mmproj tensor offset missing: ") + t->name; return 0; }
+-            const size_t off = e.data_off + gguf_get_tensor_offset(e.gctx, tid);
+-            tmp.resize(nb);
+-            if (::pread(e.fd, tmp.data(), nb, (off_t) off) != (ssize_t) nb) {
+-                ggml_backend_buffer_free(e.wbuf); e.wbuf = nullptr;
+-                err = std::string("short read of the mmproj tensor ") + t->name;
+-                return 0;
+-            }
+-            ggml_backend_tensor_set(t, tmp.data(), 0, nb);
++        allocation_failed = true;
++        err = "cannot allocate the vision weights on the chosen backend";
++        return 0;
++    }
++    for (auto* t = ggml_get_first_tensor(e.wctx); t; t = ggml_get_next_tensor(e.wctx, t)) {
++        const int tid = gguf_find_tensor(e.gctx, t->name);
++        const size_t count = ggml_nbytes(t);
++        if (tid < 0) { err = "missing mmproj tensor offset"; return 0; }
++        const size_t rel = gguf_get_tensor_offset(e.gctx, tid);
++        if (e.data_off > e.file_bytes || rel > e.file_bytes - e.data_off ||
++            count > e.file_bytes - e.data_off - rel) {
++            err = std::string("short mmproj tensor: ") + t->name;
++            return 0;
+         }
+-    }
+-
+-    // ---- the graph
++        ggml_backend_tensor_set_async(device, t, e.mapped + e.data_off + rel, 0, count);
++    }
++    ggml_backend_synchronize(device);
++
++    // Graph metadata is host memory, needed only after the first image.
++    if (e.graph_buf.empty()) e.graph_buf.resize((size_t) 96 << 20);
+     ggml_init_params gp{e.graph_buf.size(), e.graph_buf.data(), true};   // tensors only: the scheduler allocates their data
+     ggml_context* ctx = ggml_init(gp);
+     if (!ctx) { err = "cannot create the vision graph context"; return 0; }
+@@ -466,10 +486,11 @@
+     ggml_tensor *inp = nullptr, *pos_w = nullptr, *pos_h = nullptr;
+     int n_rows = 0;
+     ggml_tensor* outt = build_graph(e, ctx, gf, W, H, &inp, &pos_w, &pos_h, &n_rows);
+-    ggml_backend_sched_reset(e.sched);
+-    if (!ggml_backend_sched_alloc_graph(e.sched, gf)) {
++    ggml_backend_sched_reset(lease.sched);
++    if (!ggml_backend_sched_alloc_graph(lease.sched, gf)) {
+         ggml_free(ctx);
+-        err = "cannot allocate the vision graph (no VRAM for this picture size)";
++        allocation_failed = true;
++        err = "cannot allocate the vision graph on the chosen backend";
+         return 0;
+     }
+ 
+@@ -497,7 +518,7 @@
+         ggml_backend_tensor_set(pos_w, w_pos.data(), 0, w_pos.size() * sizeof(int32_t));
+         ggml_backend_tensor_set(pos_h, h_pos.data(), 0, h_pos.size() * sizeof(int32_t));
+     }
+-    if (ggml_backend_sched_graph_compute(e.sched, gf) != GGML_STATUS_SUCCESS) {
++    if (ggml_backend_sched_graph_compute(lease.sched, gf) != GGML_STATUS_SUCCESS) {
+         ggml_free(ctx);
+         err = "the vision graph failed to compute";
+         return 0;
+@@ -507,9 +528,8 @@
+     ggml_backend_tensor_get(outt, rows_f.data(), 0, rows_f.size() * sizeof(float));
+ 
+     // ---- release the weights' device buffer and the graph's scratch
+-    ggml_backend_sched_reset(e.sched);
++    ggml_backend_sched_reset(lease.sched);
+     ggml_free(ctx);
+-    release_weights(e);
+ 
+     // ---- the SVE1 record
+     FILE* f = std::fopen(out.c_str(), "wb");
+@@ -522,4 +542,14 @@
+     return rows;
+ }
+ 
++int encode(Encoder& e, const std::string& image, const std::string& out, int max_tokens, std::string& err) {
++    Img img;
++    if (!preprocess(image, max_tokens, img, err)) return 0;
++    bool allocation_failed = false;
++    const int rows = encode_pixels(e, img, out, e.dev, allocation_failed, err);
++    if (rows || !e.use_gpu || !allocation_failed) return rows;
++    std::fprintf(stderr, "xolotl-inkling: %s; encoding these pixels on CPU\n", err.c_str());
++    return encode_pixels(e, img, out, e.cpu, allocation_failed, err);
++}
++
+ }   // namespace inkling_vision
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -4145,7 +4145,7 @@
+     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
+     # says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a GPU encoder
+     # (only when the config has no reserve of its own).
+-    if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
++    if isinstance(cfg.get("vision"), dict) and not cfg["vision"].get("in_engine") and "--vision" not in args:
+         args.append("--vision")
+         note = "added --vision"
+         if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:

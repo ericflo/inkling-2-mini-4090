@@ -45,12 +45,15 @@ if [[ $engine != xolotl ]]; then
 fi
 if [[ $engine != native ]]; then
     checkout https://github.com/Indras-Mirror/Xolotl vendor/xolotl b23abcdc07e0120b31677c4a67c65f438087ce4d
-    if ! git -C vendor/xolotl apply --reverse --check "$root/xolotl-ada.patch" 2>/dev/null; then
-        for patch in k4v4.patch hot-loops.patch nll-tail.patch xolotl-ada.patch; do
-            apply_once vendor/xolotl "$patch"
-        done
+    if ! git -C vendor/xolotl apply --reverse --check "$root/xolotl-vision.patch" 2>/dev/null; then
+        if ! git -C vendor/xolotl apply --reverse --check "$root/xolotl-ada.patch" 2>/dev/null; then
+            for patch in k4v4.patch hot-loops.patch nll-tail.patch xolotl-ada.patch; do
+                apply_once vendor/xolotl "$patch"
+            done
+        fi
+        apply_once vendor/xolotl xolotl-model-metadata.patch
+        apply_once vendor/xolotl xolotl-vision.patch
     fi
-    apply_once vendor/xolotl xolotl-model-metadata.patch
     kiln_rev=c0898db64747c88b823a6d9ff3998b43348b0f56
     if [[ ! -f vendor/kiln-fa/.inkling-revision || $(<vendor/kiln-fa/.inkling-revision) != "$kiln_rev" ]]; then
         mkdir -p vendor/kiln-fa

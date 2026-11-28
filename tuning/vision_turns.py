@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--url", default="http://127.0.0.1:18422/v1")
     parser.add_argument("--source-tokens", type=int, default=0)
     parser.add_argument("--size", nargs=2, type=int, default=(640, 480))
+    parser.add_argument("--first-only", action="store_true", help="measure one fresh image and source request")
+    parser.add_argument("--check-reuse", action="store_true", help="also verify cache isolation and follow-up hits")
     args = parser.parse_args()
     source = []
     if args.source_tokens:
@@ -58,15 +60,22 @@ def main():
                               answer=answer, usage=body["usage"])), flush=True)
         if expected not in answer:
             raise RuntimeError(f"{name}: expected {expected!r} in final answer")
-        return messages + [message]
+        return messages + [message], body["usage"]
 
     a, b = (image_part(screenshot(label, tuple(args.size))) for label in ("LIME 731", "MINT 284"))
     question = text_part("Read the label on the last image. Give its word and number.")
     def request(part):
         return [{"role": "user", "content": [part, *source, question]}]
-    original = ask("first", request(a), "LIME 731")
-    ask("followup", original + [{"role": "user", "content": "Repeat the label you saw."}], "LIME 731")
-    changed = ask("replacement", request(b), "MINT 284")
+    original, first = ask("first", request(a), "LIME 731")
+    if args.first_only:
+        return
+    _, followup = ask("followup", original + [{"role": "user", "content": "Repeat the label you saw."}], "LIME 731")
+    changed, replacement = ask("replacement", request(b), "MINT 284")
+    if args.check_reuse:
+        if followup["prompt_tokens_details"]["cached_tokens"] < first["prompt_tokens"] - 1:
+            raise RuntimeError("The unchanged image history was reread")
+        if replacement["prompt_tokens_details"]["cached_tokens"] > 32:
+            raise RuntimeError("The cache reused positions beyond the changed first image")
     ask("two-images", changed + [{"role": "user", "content": [a, question]}], "LIME 731")
 
 
