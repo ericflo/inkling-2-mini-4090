@@ -74,10 +74,11 @@ if [[ $engine != native ]]; then
     install -m755 build-xolotl/xolotl-inkling build-serving/xolotl-inkling.new
     mv build-serving/xolotl-inkling.new build-serving/xolotl-inkling
     .venv/bin/hf download Xylolabs/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4-XL.gguf --revision 703c360b166e0d4718cd72fef4e0852332aef27d --local-dir models
-    .venv/bin/hf download unsloth/Inkling-2-Mini-GGUF dspark/dspark-Inkling-2-Mini-BF16.gguf --revision 8078d149286eec7193795413b9e0643da6d11fa1 --local-dir models
+    .venv/bin/hf download unsloth/Inkling-2-Mini-GGUF dspark/dspark-Inkling-2-Mini-BF16.gguf mmproj-F16.gguf --revision 8078d149286eec7193795413b9e0643da6d11fa1 --local-dir models
     sha256sum -c <<'SUMS'
 4debd715558327bf914966dfc97d6c6ec43357efd7cf676109601e37909338aa  models/Inkling-2-Mini-NVFP4-XL.gguf
 b8985695c949a4e3270666b44b65959a8c3a599c6e599e0e3e5028f8c217f7b2  models/dspark/dspark-Inkling-2-Mini-BF16.gguf
+3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f  models/mmproj-F16.gguf
 SUMS
     .venv/bin/cmake --build build-xolotl --target mixed_weights
     draft_src=models/dspark/dspark-Inkling-2-Mini-BF16.gguf

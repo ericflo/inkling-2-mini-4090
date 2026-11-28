@@ -60,7 +60,8 @@ class ModelMetadataTest(unittest.TestCase):
             exported = subprocess.check_output([sys.executable, ROOT / "pi_config.py", "--print"], env=env)
             self.assertEqual(list(json.loads(exported)["providers"]), ["inkling-4090"])
             self.assertEqual(before, dest.read_bytes())
-            for ctx in (8192, 32768):
+            for ctx, vision in ((8192, None), (32768, object()), (8192, None)):
+                self.svc.vision = vision
                 self.engine.max_context = ctx
                 subprocess.run([sys.executable, ROOT / "pi_config.py"], env=env, check=True)
                 providers = json.loads(dest.read_text())["providers"]
@@ -68,7 +69,7 @@ class ModelMetadataTest(unittest.TestCase):
                 model, = providers["inkling-4090"]["models"]
                 self.assertEqual((model["contextWindow"], model["maxTokens"]), (ctx, ctx - 8))
                 self.assertTrue(model["reasoning"])
-                self.assertEqual(model["input"], ["text"])
+                self.assertEqual(model["input"], ["text", "image"] if vision else ["text"])
                 self.assertEqual(model["thinkingLevelMap"]["off"], "none")
                 self.assertEqual(model["thinkingLevelMap"]["max"], "max")
                 self.assertEqual(model["name"], "My model")

@@ -9,7 +9,7 @@
 
 ## Current research
 
-The new single-token output kernel produced all 3,216,384 logits bit for bit. Its median time was 0.80 ms against 1.01 ms for the ordinary weights and 1.83 ms for unpacking in stripes. Can those savings shorten a full repair? We are testing the same complete stock Pi turn first, then the live 42-file task.
+**Images in the default launcher.** We are testing the model’s F16 image encoder with the existing 262,144-token Q8 profile. It can transfer its weights to the GPU only when a new picture arrives. We will measure a cold image, repeated screenshots and an image in a nearly full context to see how much VRAM and time each costs.
 <!-- end-catch-up -->
 
 **Run Pi against Inkling 2 Mini with a 262,144-token window on one 24 GB RTX 4090.** The [README](README.md) covers installation and the first launch.

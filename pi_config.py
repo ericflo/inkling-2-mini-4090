@@ -67,7 +67,9 @@ def update_provider(config):
     if configured is None:
         configured = {"id": model["id"], "name": "Inkling 2 Mini (RTX 4090)"}
         models.append(configured)
-    configured.update(contextWindow=window, maxTokens=output, input=["text"],
+    image_capable = ("image" in model.get("architecture", {}).get("input_modalities", [])
+                     or model.get("modalities", {}).get("vision") is True)
+    configured.update(contextWindow=window, maxTokens=output, input=["text", "image"] if image_capable else ["text"],
                       reasoning=any(level_map[level] is not None for level in pi_levels[1:]),
                       thinkingLevelMap=level_map)
     configured.setdefault("compat", {}).update(supportsStore=False, supportsDeveloperRole=False,

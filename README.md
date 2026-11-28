@@ -31,7 +31,13 @@ The default server launch registers the active model in Pi’s `~/.pi/agent/mode
 pi --model inkling-4090/inkling-2-mini
 ```
 
-Use `/thinking` for off, minimal, low, medium, high, xhigh or max. Inkling gives xhigh and max the same effort (0.99). This configuration takes text input.
+Use `/thinking` for off, minimal, low, medium, high, xhigh or max. Inkling gives xhigh and max the same effort (0.99). The default profile accepts text and images. For example, run the following in a checkout containing a screenshot.
+
+```sh
+pi --model inkling-4090/inkling-2-mini @screenshot.png "What does the error dialog say?"
+```
+
+For an existing installation, rerun `./setup.sh` once to install the hash-verified F16 image projector and update the engine. Restart `./run.sh` and reopen Pi’s model selector. The GPU encodes new images on demand. `VISION=cpu ./run.sh` selects CPU encoding and `VISION=off ./run.sh` serves text only.
 
 Inspect the active configuration with `curl -s http://127.0.0.1:18422/v1/models/inkling-2-mini`. The model card lists `supported_reasoning_efforts`, `context_window` and `max_output_tokens`. Input and output share the context. Xolotl also reserves eight tokens, so a prompt of 200,000 tokens in a 262,144-token window leaves 62,136 tokens for the reply.
 

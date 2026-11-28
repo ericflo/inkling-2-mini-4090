@@ -129,6 +129,8 @@ PROFILE=long      524,288 tokens (rotated Q4)
 PROFILE=max       1,048,576 tokens (rotated Q4 with expert offload)
 PROFILE=native or native-long selects the NInfer comparison backend.
 
+Pi and agent accept images by default. VISION=gpu, cpu or off selects Xolotl's
+image encoder. INKLING_MMPROJ overrides the F16 projector installed by setup.sh.
 HOST, PORT, CTX, KV, CHUNK and DRAFT override the profile. DRAFT controls DSpark.
 INKLING_BRANCH_MIB=0 disables the approximately 4.3 GiB host cache for returning to earlier Pi histories.
 TUNING=manual leaves kernel switches and history drafting to the caller. See PROGRESS.md.
@@ -169,6 +171,14 @@ if [[ $engine == native ]]; then
     if (( DRAFT > 0 )); then args+=(--spec dspark --draft-tokens "$DRAFT"); fi
     exec build-native/apps/ninfer-serve "${args[@]}" "$@"
 elif [[ $engine == xolotl ]]; then
+    image_default=off
+    if [[ $profile == pi || $profile == agent ]]; then image_default=gpu; fi
+    export VISION=${VISION:-$image_default}
+    case $VISION in gpu|cpu|off) ;; *) echo "Xolotl VISION must be gpu, cpu or off" >&2; exit 2;; esac
+    if [[ $VISION != off ]]; then
+        export INKLING_MMPROJ=${INKLING_MMPROJ:-"$root/models/mmproj-F16.gguf"}
+        [[ -r $INKLING_MMPROJ ]] || { echo "Missing image projector: $INKLING_MMPROJ. Run ./setup.sh to install it." >&2; exit 1; }
+    fi
     export PYTHONPATH="$root/vendor/xolotl"
     cfg=$(mktemp "$root/logs/xolotl.XXXXXXXX.json")
     .venv/bin/python - "$cfg" <<'PY'
@@ -182,6 +192,10 @@ if int(get("DRAFT",0)):
 if get("VRAM_BUDGET"):
     args.extend(["--vram-budget-mib", get("VRAM_BUDGET")])
 cfg = dict(arch="inkling2_loop", exe=str(Path(os.environ.get("INKLING_EXE",root/"build-serving/xolotl-inkling")).resolve()), cwd=str(root), args=args, tokenizer=str(root/"models/tokenizer"), model_name="inkling-2-mini", log=str(Path(get("INKLING_ENGINE_LOG",root/"logs/xolotl-engine.log")).resolve()))
+if get("VISION") != "off":
+    args.extend(["--mmproj", str(Path(os.environ["INKLING_MMPROJ"]).resolve()), "--vision-device", os.environ["VISION"]])
+    cfg.update(vision={"in_engine": True, "max_tokens": 4096},
+               image_pad="<|unused_200054|>", vision_start="<|content_image|>")
 if get("REQUEST_LOG"):
     cfg["request_log"] = str(Path(os.environ["REQUEST_LOG"]).resolve())
 Path(sys.argv[1]).write_text(json.dumps(cfg))
