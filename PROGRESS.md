@@ -3,15 +3,13 @@
 <!-- catch-up -->
 ## Current best result
 
-**262,144-token context on one RTX 4090.** Stock Pi completed the **42-file repair in 234.46 s** at **245,363 input tokens**, passing all 18 checks. Pi compacted its history once. The fastest fresh read of the 68-file attachment was **5,584 tokens/s** on 247,361 actual input tokens. Reopening the checkout with 247,360 saved tokens took **6.89–27.23 s** from request to first token across 3 fresh server processes.
-
-**Images at 259K.** On a follow-up about the same screenshot, the updated worker reused 259,322 of 259,331 input tokens. Time to first token fell from **83.39 s to 0.46 s**. Both runs read the correct label from the original screenshot and answered the follow-up correctly.
-
-**Independent stock Pi exploration:** 16 completed runs reached 258,455–262,131 input tokens. None produced all nine answers and five citation groups. The full tool results and Pi's response limits were preserved.
+- **One Pi agent with images.** Bare `./run.sh` read a 4K screenshot at **261,320 input tokens** with **23,974 MiB** peak board memory. At 259K, asking about the same screenshot again took **0.33 s to the first token**, down from 83.39 s.
+- **Four active clients.** `PROFILE=batched ./run.sh` decoded four short requests together at **190.9 aggregate output tokens/s** during the fully occupied part of the run. All four lanes share a 262,144-token pool.
+- **Text reference.** Stock Pi passed all **18/18 checks** in the 42-file repair at 245,363 input tokens in **234.46 s**. Its fastest fresh read of the 68-file attachment was **5,584 input tokens/s**.
 
 ## Current research
 
-**Memory pressure and proxy concurrency.** We are testing a new 4K image after a long session and an image returned by Pi’s file reader. The encoder can release the language model’s temporary GPU buffers before reading fresh pixels. Xolotl handled four connected clients with one active generation and three waiters. A second installed engine, NInfer, has batched decoding. We are checking how much context it can serve with four lanes and images on this card.
+**Checking text parity and the two launch modes.** The long screenshot tests passed, including a stock Pi session with an attached source tree. We are replaying eight recorded Pi turns against the prior text worker and the image-enabled worker to check whether the memory changes affected text output. We are also checking stock Pi’s image input through the four-lane launcher.
 <!-- end-catch-up -->
 
 ## Images and simultaneous clients
@@ -28,16 +26,34 @@ Each column is the median of three encodes per size with the language model unlo
 
 **Multi-turn image history.** Both servers used the same source snapshot and image files, normal reasoning and their ordinary output allowance. Sampled reply lengths varied. Time to first token includes server-side preparation and prefill.
 
-| Image turn | Original cached tokens | Updated cached tokens | Original first token | Updated first token |
+| Image turn | Original cached tokens | Current cached tokens | Original first token | Current first token |
 |---|---:|---:|---:|---:|
-| First screenshot with 259K source tokens | 0 | 0 | 46.45 s | 47.35 s |
-| Same screenshot, follow-up question | 0 | 259,322 | 83.39 s | 0.46 s |
-| Replace first screenshot with a new label | 0 | 0 | 115.42 s | 72.63 s |
-| Append a second screenshot | 0 | 259,310 | 132.03 s | 1.12 s |
+| First screenshot with 259K source tokens | 0 | 0 | 46.45 s | 48.00 s |
+| Same screenshot, follow-up question | 0 | 259,360 | 83.39 s | 0.33 s |
+| Replace first screenshot with a new label | 0 | 0 | 115.42 s | 47.78 s |
+| Append a second screenshot | 0 | 259,340 | 132.03 s | 0.55 s |
 
 Each final answer contained the expected label. Swapping the first image correctly forced a fresh read. Unchanged image rows can reuse the live cache or its recurrent checkpoint after a byte-for-byte comparison. Image histories stay out of the text-only disk and host branch caches. Pi’s ordinary file reader also returned a PNG successfully, and the model read both parts of its label.
 
+The original worker had already encoded both screenshots before the test. The current worker started with an empty image cache. On the replacement turn it released 4,352 MiB of invalidated KV pages. An intermediate build that reused identical images but retained those pages needed 72.63 s to produce the first replacement token. The current build needed 47.78 s. These are measurements of individual turns on a Windows-shared GPU.
+
+**Near the context limit.** The full-Q8 worker read a 3840×2160 screenshot and 257,200 source tokens in one request. The server counted **261,320 input tokens**, including 4,080 image rows. It returned the correct label, with 55.99 s to first token and 58.17 s to the complete answer. At 200 ms sampling intervals, peak total board usage was **23,974 of 24,564 MiB**, including the Windows desktop. The image encode accounted for 5.69 s.
+
+Stock Pi independently attached a 1080p screenshot and a source snapshot. At **255,485 input tokens** it correctly returned both the image label and the first source path. A separate request used Pi’s read tool to obtain a PNG on the next turn. GPU allocation failure was tested separately by denying the projector’s 639,324,160-byte allocation. The automatic CPU retry returned all 192 image rows byte-identically to explicit CPU encoding.
+
 **Proxy concurrency.** Four simultaneous text requests to the initial Xolotl image server all returned HTTP 200. One ran while three waited. They finished at 9.01, 12.77, 19.00 and 25.36 s from dispatch, including their different-length replies. Use one active upstream request if the proxy queues clients. Four upstream connections also work if those clients can wait. Set `./run.sh --max-queue 3` to bound the server at one active plus three waiting calls.
+
+**Four-way continuous batching.** With `PROFILE=batched ./run.sh`, NInfer schedules four independent conversation states, sharing 262,144 KV positions across the server. During 19 half-second telemetry intervals with a full four-row decode batch, aggregate decoding ranged from 175.1 to 204.8 tokens/s (median 190.9). All four requests completed, generating 481–954 tokens each. The entire burst returned 2,715 output tokens in 18.54 s, about 146 aggregate tokens/s including startup of the requests and the tail as shorter replies finished. These prompts had 34 tokens each. This is a short-context throughput measurement. The same server read a fresh 640×480 screen label in 1.15 s.
+
+On this shared desktop, 512-row prefill and four-lane CUDA graph reservation exceeded the memory planner’s budget. The working launch used 256-row prefill, eager execution, a rotated four-bit KV cache and dynamic vision. It reported 389.67 MiB of free device memory after startup. One long sequence can consume most of the shared pool, and a fresh image also needs room for the encoder lease. Use a proxy limit of four for this profile and one for the default full-Q8 single-session profile.
+
+To repeat the image and concurrency probes, run these commands against the corresponding local server. The image probe uses the pinned source corpus from setup. Its follow-up check requires a hit across the original image and a miss when the pixels change.
+
+```sh
+.venv/bin/python tuning/vision_turns.py --source-tokens 259000 --check-reuse
+.venv/bin/python tuning/vision_turns.py --source-tokens 257200 --size 3840 2160 --first-only
+.venv/bin/python tuning/parallel_clients.py --clients 4
+```
 
 **Run Pi against Inkling 2 Mini with a 262,144-token window on one 24 GB RTX 4090.** The [README](README.md) covers installation and the first launch.
 

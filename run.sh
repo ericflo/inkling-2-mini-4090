@@ -20,6 +20,7 @@ case "$profile" in
     q4) engine=xolotl; ctx=262144; kv=k4v4; chunk=2048; draft=4 ;;
     native)  engine=native; ctx=163840; kv=rk4v4; chunk=2048; draft=3 ;;
     native-long) engine=native; ctx=262144; kv=rk4v4; chunk=2048; draft=0 ;;
+    batched) engine=native; ctx=262144; kv=rk4v4; chunk=256; draft=0 ;;
     max)
         engine=xolotl; ctx=1048576; kv=k4v4; chunk=2048; draft=0; budget=19800
         if (( free_mib >= 22600 )); then chunk=3072; budget=21000; fi
@@ -128,6 +129,8 @@ PROFILE=q4        262,144 tokens, rotated Q4 and four-token DSpark
 PROFILE=long      524,288 tokens (rotated Q4)
 PROFILE=max       1,048,576 tokens (rotated Q4 with expert offload)
 PROFILE=native or native-long selects the NInfer comparison backend.
+PROFILE=batched   Four NInfer decode lanes, 262,144 shared KV tokens, dynamic vision.
+                  Requires ./setup.sh native. MAX_CONCURRENCY overrides its lane count.
 
 Pi and agent accept images by default. VISION=gpu, cpu or off selects Xolotl's
 image encoder. INKLING_MMPROJ overrides the F16 projector installed by setup.sh.
@@ -165,7 +168,15 @@ history=0
 if [[ $engine == xolotl ]]; then history=${INKLING_LOOKUP_DRAFT:-0}; fi
 printf 'Inkling 2 Mini | %s | context %s | KV %s | chunk %s | DSpark %s | history draft %s\n' "$engine" "$CTX" "$KV" "$CHUNK" "$DRAFT" "$history" >&2
 if [[ $engine == native ]]; then
-    args=(models/inkling2_mini.ninfer --host "$host" --port "$port" --max-context "$CTX" --kv-capacity "$CTX" --max-concurrency 1 --continuation-cache l1 --continuation-cache-l1-mib 4096 --kv-dtype "$KV" --prefill-chunk "$CHUNK" --vision "${VISION:-off}")
+    lanes=1
+    native_vision=off
+    args=(models/inkling2_mini.ninfer --host "$host" --port "$port" --max-context "$CTX" --kv-capacity "$CTX" --continuation-cache l1 --continuation-cache-l1-mib 4096 --kv-dtype "$KV" --prefill-chunk "$CHUNK")
+    if [[ $profile == batched ]]; then
+        lanes=4
+        native_vision=dynamic
+        args+=(--no-cuda-graph --default-max-tokens "$CTX")
+    fi
+    args+=(--max-concurrency "${MAX_CONCURRENCY:-$lanes}" --vision "${VISION:-$native_vision}")
     if [[ ${COLD_BENCH:-0} == 1 ]]; then args+=(--no-prefix-reuse --continuation-cache off); fi
     if [[ -n ${REQUEST_LOG:-} ]]; then args+=(--request-log-jsonl "$REQUEST_LOG"); fi
     if (( DRAFT > 0 )); then args+=(--spec dspark --draft-tokens "$DRAFT"); fi
